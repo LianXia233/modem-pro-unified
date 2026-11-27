@@ -4,7 +4,7 @@
 
 **适用于 OpenWrt 的新一代 5G/LTE 蜂窝模组一体化管控中心 · 原生 Rust 守护进程 · 覆盖 13 家厂商 92 款型号**
 
-[![Version](https://img.shields.io/badge/Version-v1.1.0--1-blue?style=flat-square&logo=git&logoColor=white)](VERSION)
+[![Version](https://img.shields.io/badge/Version-v1.3.0--1-blue?style=flat-square&logo=git&logoColor=white)](VERSION)
 [![Daemon](https://img.shields.io/badge/Daemon-Rust%20modemd-DEA584?style=flat-square&logo=rust&logoColor=white)](rust/)
 [![Dialer](https://img.shields.io/badge/Dialer-Built--in%20QMI%20%7C%20MBIM-orange?style=flat-square)](#-自研原生-qmimbim-拨号器)
 [![Vendors](https://img.shields.io/badge/Vendors-13%20Brands%20%7C%2092%20Models-success?style=flat-square)](#-支持厂商与型号生态)
@@ -188,7 +188,7 @@ modem-pro-unified/
 ├── packaging/                  # procd 启动脚本与安装后脚本
 ├── scripts/                    # 开发与敏感信息检查辅助脚本
 ├── Makefile                    # 顶层 OpenWrt 编译规则定义
-├── VERSION                     # 统一版本号声明 (1.2.0-1)
+├── VERSION                     # 统一版本号声明 (1.3.0-1)
 └── README.md                   # 项目说明文档
 ```
 

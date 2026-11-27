@@ -9,6 +9,109 @@
 > `SUPPORT_MATRIX.md` / `DIAL_STATE_MACHINE.md`）**均只是历史记录**，
 > 不得作为当前设计依据；当前事实以源码、`config.toml` 注释与 git 历史为准。
 
+## [1.3.0] - 2026-11-28
+
+本版完成 **Rust + Tokio 全栈异步化**，并在 v1.2.0 的基础上对照 QModem、ouyangzq/modem-pro、
+luci-proto-modem-pro、luci-app-fm350、luci-app-mt5700、openvohive 六个上游做了第二轮全量审计修复。
+HTTP 路由、`{code,msg,data}` 信封、WS 帧格式保持兼容；仅**新增**可选短信锁接口与 WS `token`
+字段，未删改既有前端契约。
+
+### 架构：Tokio 全栈异步化
+
+- 移除 `tiny_http`、`ctrlc` 与 loopback 转发网关，守护进程统一跑在多线程 Tokio 运行时
+  （worker 1~4、阻塞池 48、栈 512 KiB），退出时 `shutdown_timeout(5s)`。
+- 新增原生 HTTP/1.1 服务：keep-alive、16 KiB 头 / 1 MiB 体上限、chunked、`Expect: 100-continue`、
+  读头/读体/写回超时、连接数 96 与在途 handler 48 双信号量、`INFLIGHT_WAIT=30s`、
+  `HANDLER_BUDGET=150s`（超时回 504）。
+- WebSocket 改为同端口原生实现：每连接读/写两条 task，出站走有界 mpsc（64）+ `try_send`，
+  慢客户端只回收自己；心跳 ping、空闲 4×30s 回收、占串口指令在阻塞池内去重执行。
+- 新增 `runtime::periodic`：`interval` 计时 + `spawn_blocking` 执行，非重入、panic 监督、
+  本地状态跨拍保留；NTP、ifstat、巡检、调度、采样、热插拔、日志推送全部迁入。
+- 优雅退出链路：信号只置 `watch(true)` → 停止 accept → 3s 等在途 → 删 PID → 刷台账/停拨号器（5s）
+  → 丢弃运行时；任一步超时都有兜底，不再在信号处理器里直接 `process::exit`。
+- 阻塞业务（串口 AT、sysfs、uci、curl、QMI/MBIM、文件台账）全部通过 `spawn_blocking`
+  或托管阻塞池隔离，reactor 上不再有同步 IO。
+
+### 安全
+
+- ubus 鉴权不再 fail-open：HTTP 非 2xx / 正文不可解析一律判“会话无效”，只有连接失败/超时才
+  降级放行；拒绝匿名全 0 sid，并校验 `ubus_rpc_session` 回显与 `expires`。
+- `/api/login` 按 IP 限流（60 秒 5 次 → 429 + `Retry-After`）；`/api/logout` 先销毁 rpcd 会话。
+- 不再信任客户端 `X-Real-IP`：网关移除后对端地址本来就是真实的，继续信任该头等于给局域网
+  发“本机免登录”通行证。
+- 新增可选短信锁：`POST /api/sms/auth|lock|password`，1 小时 token、IP 失败限流；
+  读/删/发短信与屏端 WS 指令均受控。默认关闭（`[sms] sms_password = ""`），不影响现有页面。
+
+### 协议与数据面
+
+- QMI：帧长字段 < 13 时逐字节重同步（旧实现会让坏帧永久卡死后续事务）；`Get Pkt Status`
+  缺状态 TLV 归为“未知”而不是“已断开”，不再周期性拆健康呼叫。
+- MBIM：发送按 `MaxControlTransfer` 分片、接收按 `total/current` 重组；`CONNECT` 请求修正为
+  规范的 60 字节固定头；`NwError` 改读固定偏移 32；去激活幂等（`stopped` 闸门）。
+- 控制口/拓扑：`cdc-wdm` 按数字排序并告警多候选；QMAP mux 下钻 `net/<父口>/net/<mux>`，
+  `_N` 与 `.N` 两种命名都识别；父口不再被当成数据口。
+- IPv6：static 模式补每设备策略路由表（`200+ifindex`）与 `from <addr>` 规则；全局地址消失时
+  主动撤销默认路由与规则，避免 PDP 重建后旧 v6 黑洞。
+- DNS：解析 QMI WDS 的 v6 DNS TLV（0x27/0x28）；`wan_dns` 为空/off 时用会话上报的 DNS 兜底。
+- MTU：新增归属台账字段（`mtu_written` / `mtu_ours`），会话 MTU 变化时更新，用户手改的值永不覆盖。
+- 流量与配额：`IfStat` 按模组分槽（多模组不再互相覆盖/清基线）；配额优先用 sysfs 会话累计，
+  换数据源时重建基线，避免升级瞬间把两套计数差算成用量。
+
+### 短信 / AT / 厂商
+
+- CNMI 对所有厂商下发/确认（只要求“新短信 → `+CMTI`”两项），并在每模组首次运行时读一次卡内短信。
+- 长短信：新增跨读取 `PartialStore`（按号码/引用号/总段数暂存，集齐才输出，上限 16 条）；
+  文本模式按 UTF-16 单元/GSM7 septet 计费，多段一律改走 PDU（带 UDH）；文本发送失败补 `ESC`。
+- 展锐/百旺 USSD 业务码按 HEX 下发；展锐 `AT+CGCONTRDP=1` 优先、失败回退标准写法。
+- 本机号码三级回退：`AT+CNUM` → 电话本 `"ON"` 存储区（CPBS/CPBR，读完恢复） → 直读 EF_MSISDN
+  （BCD 解码、TON 判 `+`、文件不可用后不再重试）。
+- 服务小区：接线并实现高新兴/美格/有方/合宙/Sierra/Thales/富士康/Telit 的私有格式解析，
+  这些机型的 `QENG` 一律 ERROR 不再导致频段/频点恒空；Telit `#CAINFOEXT` 同时用于 CA 卡片。
+- 锁网：补齐 Simcom `CCELLCFG/C5GCELLCFG`（含 `+CNMP`）、Fibocom `GTCELLLOCK`（含查询回读）、
+  鼎桥 `^LTEFREQLOCK/^NRFREQLOCK`（CFUN=0/1 生效）、展锐解除 `SPCELLLOCK=0,0,0`；
+  统一 API 语义 `1=频点+PCI / 2=仅频点`；Simcom 解锁改 `AT+CSYSSEL`（不再直接拒绝）。
+- USB 网卡模式：写策略默认拒绝，仅移远/美格全档、百旺仅 ECM；读取只对 `AT+QCFG` 方言发 AT。
+
+### 可靠性与可观测性
+
+- `is_running()` 改为原子快照，不再持 AT 锁探活（一条扫网命令不再让全部后台循环停摆）；
+  `repoint()` 原子完成 `at=None + port=新值`，消除改口竞态。
+- AT 限流把 sleep 移到锁外（`release()`/统计不再被 10 秒窗口卡住），`stats()` 不再返回
+  `usize::MAX` 哨兵。
+- 异步任务在跑上限 16，满员立即回失败；定时任务 tick 与“立即执行”按 `(task_id, phase)` 单飞。
+- 日志：512 行内存环 + 2 MiB 文件轮转（`.1`）；`/api/logs` 在文件不可读时回退内存环。
+- 企业微信推送移出 URC 拍，curl 可用性缓存；阻塞 IO 下沉；台账统一原子写（`.tmp` + rename）。
+- netifd：上报脚本只对 `proto_init_update "*" 1` 注入 keep（deconfig 不再保留旧租约）；
+  注入 0 处直接让 setup 失败；`reqprefix=no` 显式导出 `MP_PD=no`，不再被补成 `-P0`；
+  新增 `renew_handler` 与 USR1 续租（wan-client 转发给 udhcpc，不误杀进程）。
+- `init.d` / `prerm` 停止时清理 netifd 拉起的 `modemd wan-client`；`status` 只认 PID 文件里的
+  守护进程，不再把 wan-client 当主进程。
+
+### LuCI
+
+- 协议页补 `extendprefix` / `mp_no_v6` / `reqopts` 控件；`ip6prefix` 文案改为“需手工填，
+  自动回填未实现”，避免误导。
+
+### 升级注意
+
+- 依赖变化：移除 `tiny_http` / `ctrlc`；`Cargo.lock` 已同步，目标机仍无新增动态库依赖。
+- 鉴权：外部请求不再接受 `X-Real-IP`；经本机代理（ucode）的请求仍按 127.0.0.1 免登录。
+- 登录接口开始限流（429）；登出会真正销毁 rpcd 会话。
+- 新增可选 `[sms] sms_password`（默认空 = 不启用）；启用后需先 `POST /api/sms/auth`。
+- USB 网卡模式写入对未取证厂商默认拒绝（此前会下发无效 QCFG）；读取仍正常展示。
+
+### 验证
+
+`cargo check --all-targets`、`cargo clippy --all-targets -- -D warnings`、`cargo test --locked`
+（876 passed / 0 failed / 0 ignored）全部通过；所有 shell 脚本 `sh -n`、全部 LuCI JS `node --check`
+通过。
+
+### 已知未覆盖（需真机/手册取证）
+
+Quectel legacy `AT+QCFG="band"` 与 `common/lte` 锁小区平台档；展锐 `SP*`、openluat `AT*BAND`、
+高新兴 `AT+ZBAND` 的频段读改写；cdc-wdm 协议类型校验与 MHI 编号→控制器映射；AT 队列硬超时/
+分级容量；URC 与 AT 锁彻底解耦；短信锁 LuCI 解锁 UI。
+
 ## [1.2.0] - 2026-11-17
 
 本版是 **v1.1.0 之后的全量审查修复版**：按「模块识别 → 拨号 → 接口拉起 → IPv4/IPv6 取址 → APN
