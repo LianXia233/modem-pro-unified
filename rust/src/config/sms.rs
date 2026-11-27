@@ -12,12 +12,19 @@ use serde::Deserialize;
 pub struct SmsConfig {
     /// 期望的存储区（空 = 不干预，沿用模组当前值）。
     pub sms_memory: String,
+    /// 短信访问密码（空 = 不启用短信锁；与 Go 版「默认启用」不同：
+    /// 当前 LuCI 页面没有解锁入口，默认加锁会把短信页锁死）。
+    ///
+    /// 启用后 `sms/read|delete|send` 与 WS 的短信指令都要求
+    /// `POST /api/sms/auth` 换来的 `sms_token`。
+    pub sms_password: String,
 }
 
 impl Default for SmsConfig {
     fn default() -> Self {
         Self {
             sms_memory: "SM".to_string(),
+            sms_password: String::new(),
         }
     }
 }

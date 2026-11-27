@@ -2,8 +2,19 @@
 # modem-pro 卸载前（prerm）。IPKG_INSTROOT 非空 = 离线 rootfs，跳过。
 [ -n "$IPKG_INSTROOT" ] && exit 0
 
+# 先 down 掉由本包创建的 modem_pro 接口：常驻的 wan-client 是 **netifd** 拉起的，
+# 不在 procd 的实例树里，只 stop 守护进程会留下它和 udhcpc/odhcp6c 占着网卡。
+uci -q show network 2>/dev/null \
+	| grep -F ".proto='modem_pro'" \
+	| cut -d. -f2 \
+	| while read -r _iface; do
+		[ -n "$_iface" ] && ifdown "$_iface" 2>/dev/null
+	done
+
 /etc/init.d/modemd stop 2>/dev/null
 /etc/init.d/modemd disable 2>/dev/null
+# 兜底：netifd 可能没来得及收掉（或接口已被用户改名）
+pkill -f '/usr/bin/modemd wan-client' 2>/dev/null
 
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
 rm -rf /tmp/luci-modulecache 2>/dev/null

@@ -2,15 +2,13 @@
 #
 # 目标平台：OpenWrt 25.x（musl）。宿主平台（Windows/Linux）也能 `cargo build` 做开发自测。
 # 依赖刻意保持精简：
-#   · tiny_http     —— 同步、轻量的 HTTP/1.1 服务器（不引入 tokio/axum 这层异步栈）
 #   · serialport    —— AT 串口（关掉 default features，避免 Linux 侧拖进 libudev）
 #   · toml          —— 读取 /etc/modemd/config.toml
 #   · serde/json    —— /api/* 的 JSON 响应契约
 #   · log           —— 日志门面（简单落盘实现见 src/logging.rs）
-#   · ctrlc         —— SIGTERM/SIGINT：退出前收干净主机侧拨号器
 #   · sha1/base64   —— WebSocket 握手（同端口推送 /ws、/display/ws）
-#   · tokio         —— 仅用于 `modemd wan-client` 子命令（netifd 接口拉起的进程监管），
-#                      用 current_thread 运行时，**不改造**上面同步的 HTTP 主循环
+#   · tokio         —— **全进程统一运行时**：HTTP/WS 服务、后台周期任务、AT 回执、
+#                      信号处理与优雅退出；同步阻塞业务通过 spawn_blocking 隔离
 #   · libc          —— wan-client 在 unix 上做 kill()/SIGTERM；Windows 不引入
 #
 # ⚠️ 版本号不在本文件里维护：发布版本以仓库根目录 VERSION 为唯一来源，
@@ -41,15 +39,16 @@ strip = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
-tiny_http = "0.12"
 serialport = { version = "4", default-features = false }
 log = { version = "0.4", features = ["std", "alloc"] }
-ctrlc = "3"
 sha1 = "0.10"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false }
 tokio = { version = "1", default-features = false, features = [
     "rt",
+    "rt-multi-thread",
+    "net",
+    "io-util",
     "time",
     "process",
     "signal",

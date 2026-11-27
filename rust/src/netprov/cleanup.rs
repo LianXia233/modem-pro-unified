@@ -157,6 +157,12 @@ pub fn parse_sections(net: &str) -> Vec<RawSection> {
 pub struct IfaceRecord {
     /// 生成时这台模组的 id（模组拔了以后用它判断「该不该清」）。
     pub modem_id: u32,
+    /// 本程序最后写下的 MTU（空 = 没写过 / 已交还用户）。
+    ///
+    /// MTU 不在 [`MANAGED_KEYS`] 里（用户手改要能被识别），单独记一份：
+    /// [`classify`] 只有在 `mtu` 与它一致时才不把接口判成「用户改动」。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mtu_written: String,
     /// 生成时本程序写下的选项（**只含 [`MANAGED_KEYS`]**）。
     #[serde(default)]
     pub options: BTreeMap<String, String>,
@@ -240,6 +246,11 @@ pub fn record_from(
     }
     IfaceRecord {
         modem_id,
+        mtu_written: if iface.mtu > 0 {
+            iface.mtu.to_string()
+        } else {
+            String::new()
+        },
         options,
         recorded_at: crate::logging::rfc3339(crate::logging::unix_now()),
     }
@@ -316,9 +327,18 @@ pub fn classify(section: &RawSection, rec: Option<&IfaceRecord>) -> Verdict {
         }
     }
     for k in section.options.keys() {
+        // mtu 单独判定（见下）：它不在 MANAGED_KEYS 里，但是我们会写的键。
+        if k == "mtu" {
+            continue;
+        }
         if !rec.options.contains_key(k) {
             keys.push(k.clone());
         }
+    }
+    // MTU 归属：我们写过且值没变 ⇒ 不算用户改动；否则（没写过 / 被改过）算。
+    let cur_mtu = section.options.get("mtu").map(String::as_str).unwrap_or("");
+    if cur_mtu != rec.mtu_written {
+        keys.push("mtu".to_string());
     }
     if keys.is_empty() {
         Verdict::Cleanable
@@ -493,7 +513,7 @@ pub fn archive_entry(section: &RawSection, modem_id: u32, at: &str) -> ArchiveEn
         let v = v.replace('\'', "'\\''");
         recover.push(format!("uci set network.{}.{k}='{v}'", section.name));
     }
-    recover.push(format!("uci commit network"));
+    recover.push("uci commit network".to_string());
     ArchiveEntry {
         at: at.to_string(),
         iface: section.name.clone(),
@@ -735,6 +755,7 @@ mod tests {
             m.insert((*k).to_string(), (*v).to_string());
         }
         IfaceRecord {
+            mtu_written: String::new(),
             modem_id: 1,
             options: m,
             recorded_at: String::new(),

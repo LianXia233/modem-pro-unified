@@ -99,6 +99,11 @@ impl Modem {
     }
 
     fn read_usbnet(&self) -> UsbNetMode {
+        // 只有 QCFG 方言才发这条：给别的厂商发只会回 ERROR，在 SIPC 慢总线上
+        // 每条还要白等 ~2 秒（旧实现无条件发，30 秒缓存到期就再来一次）。
+        if !supports_qcfg(self.vendor()) {
+            return self.usbnet_from_resp("");
+        }
         let resp = self
             .with_at_prio(Prio::Bulk, |p| p.command(QCFG, self.cmd_timeout))
             .unwrap_or_default();

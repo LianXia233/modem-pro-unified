@@ -231,10 +231,16 @@ impl Scheduler {
 
         g.owner = Some(ticket);
         g.waiters.retain(|&w| w != mine);
+        drop(g);
 
         // 拿到串口之后再限流：闸门衡量的是「真正发命令的节奏」，
         // 不是「谁先排到队」。放前面会让限流等待也占用 owner，别人白等。
-        let throttled = self.throttle(&mut g, prio);
+        //
+        // ⚠️ 限流等待**必须在锁外**睡：旧实现在持 `inner` 时 `thread::sleep`，
+        // 最长一个 10 秒窗口；期间 `Ticket::drop` 的 `release()` 和排障接口
+        // 的 `stats()` 全都拿不到锁（后者只能返回 `waiting=usize::MAX` 哨兵）。
+        let throttled = self.throttle(prio);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         let wait = start.elapsed().as_millis() as u64;
         let s = &mut g.stats[prio.idx()];
@@ -255,22 +261,42 @@ impl Scheduler {
 
     /// 闸门：最小间隔 + 窗口配额。返回是否真的等过。
     ///
-    /// 持 `inner` 锁调用（见模块注释：那段时间串口本就该空着）。
+    /// **锁内只算等待时长，睡眠在锁外**：owner 仍由本线程持有，别人本来就
+    /// 不该拿串口；把 `inner` 放掉只是为了让 `release()` / `stats()` 不被
+    /// 一个 10 秒的 sleep 卡住。
     ///
     /// **[`Prio::User`] 不参与窗口配额**：配额是防「程序失控把串口灌爆」的，
     /// 不是限制人。实机量到用户手动 AT 被配额挡了 2.7 秒、最长 7.7 秒 ——
     /// 用户点一下要等十秒，那这个功能就没法用了。用户自己狂点的后果由
     /// 30ms 命令间隔兜住（最多 33 次/秒，且每次都真实等应答）。
-    fn throttle(&self, g: &mut State, prio: Prio) -> bool {
+    fn throttle(&self, prio: Prio) -> bool {
         let mut waited = false;
+        loop {
+            let sleep_for = {
+                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                self.plan_wait(&mut g, prio)
+            };
+            match sleep_for {
+                None => return waited,
+                Some(d) => {
+                    waited = true;
+                    std::thread::sleep(d);
+                }
+            }
+        }
+    }
+
+    /// 锁内判定：现在能不能发。能发就记一笔配额并返回 `None`；
+    /// 需要等就返回应睡眠的时长（**不睡**）。
+    fn plan_wait(&self, g: &mut State, prio: Prio) -> Option<Duration> {
+        self.evict(g);
 
         // ① 占用之间的兜底间隔（默认 0 = 关；命令级间隔由 pacing 负责）
         if !self.limits.gap.is_zero() {
             if let Some(&last) = g.sent.back() {
                 let elapsed = last.elapsed();
                 if elapsed < self.limits.gap {
-                    std::thread::sleep(self.limits.gap - elapsed);
-                    waited = true;
+                    return Some(self.limits.gap - elapsed);
                 }
             }
         }
@@ -280,29 +306,21 @@ impl Scheduler {
         //    `User` 跳过这一条：配额防的是「程序失控」，不是限制人。
         //    但上面的 ① 间隔它照样遵守 —— 那是物理限制（半双工串口），
         //    跟「是不是人点的」无关。
-        if prio == Prio::User {
-            g.sent.push_back(Instant::now());
-            self.evict(g);
-            return waited;
-        }
-        self.evict(g);
-        if g.sent.len() >= self.limits.per_window as usize {
+        if prio != Prio::User && g.sent.len() >= self.limits.per_window as usize {
             if let Some(&oldest) = g.sent.front() {
                 let held = oldest.elapsed();
                 if held < self.limits.window {
-                    std::thread::sleep(self.limits.window - held);
-                    waited = true;
+                    return Some(self.limits.window - held);
                 }
             }
             self.evict(g);
         }
 
         g.sent.push_back(Instant::now());
-        waited
+        None
     }
 
     fn evict(&self, g: &mut State) {
-        let now = Instant::now();
         while let Some(&t) = g.sent.front() {
             // 用 elapsed 而不是 `now - t`：Instant 不保证能相减出负数
             if t.elapsed() >= self.limits.window {
@@ -311,18 +329,18 @@ impl Scheduler {
                 break;
             }
         }
-        let _ = now;
     }
 
     /// 快照统计（只读，用 `try_lock` 避免和持锁 sleep 的限流打架）。
     pub fn stats(&self) -> SchedStats {
         let g = match self.inner.try_lock() {
             Ok(g) => g,
-            // 正在限流 sleep 中：返回「忙」而不是阻塞调用方（这是给 HTTP 接口用的，
-            // 卡在这里会让页面等 10 秒）。拿不到就如实说现在忙。
+            // 理论上只在 `release()` / 登记等待者的瞬间拿不到锁（限流睡眠已经
+            // 移到锁外）。这时返回「忙」而不是阻塞调用方 —— 这是给 HTTP 用的，
+            // 卡在这里会让页面等串口。
             Err(_) => {
                 return SchedStats {
-                    waiting: usize::MAX,
+                    waiting: 0,
                     busy: true,
                     ..Default::default()
                 }

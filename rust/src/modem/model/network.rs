@@ -392,9 +392,18 @@ impl Modem {
     /// 地址走 `AT+CGPADDR` 两条指令；本仓库只用 `AT+CGCONTRDP` 一条 ——
     /// 它同时带 APN 与地址，且实测展锐之外的大多数固件都支持。
     fn query_active_context(&self) -> (Option<String>, Option<String>, Option<String>) {
-        let resp = self
-            .with_at_prio(Prio::Data, |p| p.command("AT+CGCONTRDP", self.cmd_timeout))
+        // 展锐（中兴 F50 / UMS9620）不认不带 cid 的 `AT+CGCONTRDP`；
+        // 先试 `=1`，失败再退回标准写法（依据 Go `module/unisoc/command.go`
+        // 的 `APNCandidates = ["AT+CGCONTRDP=1", "AT+CGCONTRDP", "AT+CGDCONT?"]`）。
+        let first = self
+            .with_at_prio(Prio::Data, |p| p.command("AT+CGCONTRDP=1", self.cmd_timeout))
             .unwrap_or_default();
+        let resp = if is_ok(&first) && crate::modem::at::error_line(&first).is_none() {
+            first
+        } else {
+            self.with_at_prio(Prio::Data, |p| p.command("AT+CGCONTRDP", self.cmd_timeout))
+                .unwrap_or_default()
+        };
         let (apn, mut v4, mut v6) = parse_active_context(&resp);
         // 350 系列（FM350 / RW350，广和通 MTK）的地址**只认 CGPADDR**：
         // 对齐参考实现 luci-app-fm350 的 `modem/pdp.rs` ——

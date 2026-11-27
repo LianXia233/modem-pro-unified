@@ -92,6 +92,12 @@ pub struct QuotaRecord {
     /// 上次采样时模组的累计计数器（计数式差分用）
     pub last_tx: u64,
     pub last_rx: u64,
+    /// 上次采样用的数据源（`AT+QGDCNT` / `sysfs` …）。
+    ///
+    /// 换源（例如 FM350 从 AT 计数切到 sysfs）时计数器量纲完全不同，
+    /// 必须**重建基线**，否则会把两份累计的差值当成本周期用量（巨大尖峰）。
+    #[serde(default)]
+    pub last_source: String,
     /// 上次采样时的瞬时速率与时刻（速率式积分用）
     pub last_rate_up: u64,
     pub last_rate_down: u64,
@@ -244,8 +250,9 @@ impl ImeiStore {
         }
         match serde_json::to_string_pretty(&ImeiFile { modems }) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(&self.path, text) {
-                    log::warn!("写 {path} 失败: {e}", path = self.path);
+                // 原子写：崩在写一半时不会留下半个 JSON（下次启动还能读旧文件）。
+                if !write_json_atomic(&self.path, &text) {
+                    log::warn!("写 {path} 失败", path = self.path);
                 }
             }
             Err(e) => log::warn!("序列化 IMEI 备份失败: {e}"),
@@ -377,8 +384,8 @@ impl AtPortStore {
         }
         match serde_json::to_string_pretty(&AtPortFile { modems }) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(&self.path, text) {
-                    log::warn!("写 {path} 失败: {e}", path = self.path);
+                if !write_json_atomic(&self.path, &text) {
+                    log::warn!("写 {path} 失败", path = self.path);
                 }
             }
             Err(e) => log::warn!("序列化 AT 口指定失败: {e}"),
@@ -543,8 +550,8 @@ impl AtPortBindStore {
         };
         match serde_json::to_string_pretty(&payload) {
             Ok(text) => {
-                if let Err(e) = std::fs::write(&self.path, text) {
-                    log::warn!("写 {} 失败: {e}", self.path);
+                if !write_json_atomic(&self.path, &text) {
+                    log::warn!("写 {} 失败", self.path);
                 }
             }
             Err(e) => log::warn!("序列化命令口绑定失败: {e}"),

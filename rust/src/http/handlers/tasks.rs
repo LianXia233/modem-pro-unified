@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::json;
-use tiny_http::{Method, Request};
+use crate::http::{Method, Request};
 
 use crate::error::{msg, Result};
 use crate::http::tasks::Spec;
@@ -38,7 +38,7 @@ const MAX_AT_LEN: usize = 128;
 /// 提交出去的任务闭包要 `'static`（它在工作线程里跑，可能比这次请求活得久），
 /// 所以必须能把整个 `AppState` 安全地搬进去。调用方传 `state.clone()`。
 pub fn handle(req: Request, state: Arc<AppState>, query: &HashMap<String, String>) -> Result<()> {
-    match *req.method() {
+    match req.method() {
         Method::Get => handle_get(req, &state, query),
         Method::Post => handle_post(req, state, query),
         _ => response::fail(req, -1, "method not allowed, use GET or POST"),

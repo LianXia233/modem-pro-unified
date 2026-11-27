@@ -4,7 +4,7 @@
 
 use crate::modem::at::AtPreset;
 
-use super::{any_line, Vendor, VendorSpec};
+use super::{any_line, UsbnetWrite, Vendor, VendorSpec};
 
 pub struct Spec;
 
@@ -19,6 +19,11 @@ impl VendorSpec for Spec {
 
     fn detect(&self, lines: &[String]) -> bool {
         any_line(lines, &["MEIG", "SRM8", "SLM7"])
+    }
+
+    /// 美格同属 `AT+QCFG="usbnet"` 方言（meig-cm 也用它）。
+    fn usbnet_write(&self, _value: u8) -> UsbnetWrite {
+        UsbnetWrite::Allow
     }
 
     fn at_presets(&self) -> Vec<AtPreset> {

@@ -6,14 +6,14 @@
 use std::collections::HashMap;
 
 use serde_json::json;
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{request, response, AppState};
 use crate::modem::pcidev;
 
 pub fn handle(mut req: Request, _state: &AppState, query: &HashMap<String, String>) -> Result<()> {
-    if !matches!(req.method(), tiny_http::Method::Post) {
+    if !matches!(req.method(), crate::http::Method::Post) {
         return response::fail(req, -1, "method not allowed, use POST");
     }
     let params = request::merge_form(query, &request::read_body(&mut req));

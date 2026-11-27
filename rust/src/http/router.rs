@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use tiny_http::{Method, Request};
+use crate::http::{Method, Request};
 
 use crate::error::Result;
 
@@ -71,6 +71,9 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/api/sms/read"),
     ("POST", "/api/sms/send"),
     ("POST", "/api/sms/delete"),
+    ("POST", "/api/sms/auth"),
+    ("POST", "/api/sms/lock"),
+    ("POST", "/api/sms/password"),
     ("GET", "/api/sms/storage"),
     ("POST", "/api/sms/storage"),
     ("GET", "/api/wechat"),
@@ -232,6 +235,9 @@ pub fn handle(req: Request, state: Arc<AppState>) -> Result<()> {
         ("GET", "/api/sms/read") => handlers::sms_read::handle(req, &state, &query),
         ("POST", "/api/sms/send") => handlers::sms_send::handle(req, &state, &query),
         ("POST", "/api/sms/delete") => handlers::sms_delete::handle(req, &state, &query),
+        ("POST", "/api/sms/auth") => handlers::sms_auth::auth(req, &state, &query),
+        ("POST", "/api/sms/lock") => handlers::sms_auth::lock(req, &state),
+        ("POST", "/api/sms/password") => handlers::sms_auth::set_password(req, &state, &query),
         ("GET", "/api/sms/storage") => handlers::sms_storage::handle(req, &state, &query),
         ("POST", "/api/sms/storage") => handlers::sms_storage_set::handle(req, &state, &query),
         ("GET", "/api/at") | ("POST", "/api/at") => handlers::at::handle(req, &state, &query),
@@ -251,7 +257,7 @@ pub fn handle(req: Request, state: Arc<AppState>) -> Result<()> {
         ("GET", "/api/logs") => handlers::logs::handle(req, &state, &query),
         ("GET", "/api/session") => handlers::session::session(req, &state),
         ("POST", "/api/login") => handlers::session::login(req, &state, &query),
-        ("POST", "/api/logout") => handlers::session::logout(req),
+        ("POST", "/api/logout") => handlers::session::logout(req, &state),
         // 企业微信推送（短信密码已取消，只剩外层登录闸门）
         ("GET", "/api/wechat") => handlers::wechat::handle(req, &state),
         ("POST", "/api/wechat/login") => handlers::wechat::login(req, &state),

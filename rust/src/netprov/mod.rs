@@ -544,6 +544,10 @@ pub struct ExistingIface {
     pub dns: String,
     /// 已下发的 MTU（空 = 没设过；只用来判断「要不要补」）。
     pub mtu: String,
+    /// 当前 `mtu` 是不是**本程序**写下的（由 `netprov_ifaces.json` 判定）。
+    ///
+    /// 只有「空」或「我们上次写的值」才允许更新：用户手改过就永不覆盖。
+    pub mtu_ours: bool,
     /// 已经在哪些防火墙 zone 里（zone 名，如 `wan`）。
     pub zones: Vec<String>,
 }
@@ -735,10 +739,12 @@ pub fn diff_plan(
                         key: "ip6addr".into(),
                     });
                 }
-                // MTU：只补空值。用户（或别的工具）手工设过的值不覆盖 ——
-                // 组网循环的职责是「把缺的补上」，不是争夺同一个键的所有权。
-                if p.mtu > 0 && e.mtu.trim().is_empty() {
-                    push_if_set(&mut ops, &p.name, "mtu", &p.mtu.to_string());
+                // MTU：会话 MTU 会随网络/APN 变化（1500→1430→1400），
+                // 写一次就永不更新会让大包被静默丢。但也不能抢用户的所有权：
+                // 只有「空」或「本程序上次写下的同一个值」才更新。
+                let want_mtu = p.mtu.to_string();
+                if p.mtu > 0 && e.mtu.trim() != want_mtu && (e.mtu.trim().is_empty() || e.mtu_ours) {
+                    push_if_set(&mut ops, &p.name, "mtu", &want_mtu);
                 }
                 // DNS 强制下发（见 PlannedIface.dns）：按 list 语义比较；
                 // 计划有就整体重建（delete + add_list），计划没有而现状有 ⇒ 清掉

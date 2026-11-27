@@ -1,4 +1,11 @@
-//! 后台采样循环（阶段 5）：信号 / 网络 / 流量周期采样、波动记录、配额评估与推送。
+//! 后台采样循环：信号 / 网络 / 流量周期采样、波动记录、配额评估与推送。
+//!
+//! ## 调度模型（本轮改造）
+//!
+//! 每条循环都是一个 Tokio 周期任务（[`crate::runtime::periodic`]）：
+//! **计时走 `tokio::time::interval`，单拍执行走 `spawn_blocking`**。单拍内的
+//! AT/sysfs/uci 都是同步阻塞的，放进阻塞池后既不会卡 reactor，也不会像旧实现
+//! 那样常驻一条 `thread::sleep` 裸线程。`shutdown` 置位后，下一条拍边界即退出。
 //!
 //! 分三类，判据如下：
 //!
@@ -14,13 +21,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::logging::unix_now;
-
-use super::AppState;
 use crate::modem::at::{UrcKind, UrcLine};
 use crate::modem::model::Modem;
+use crate::runtime::periodic::{self, Spec};
+
+use super::AppState;
 
 /// 配额采样节拍（秒）。配额是「24 小时都得生效」的东西，不看有没有客户端在线。
 const QUOTA_INTERVAL: u64 = 60;
@@ -29,29 +39,29 @@ const QUOTA_INTERVAL: u64 = 60;
 const LOG_INTERVAL: u64 = 1;
 
 /// 起全部后台循环（`http::serve` 装配完 `AppState` 后调用一次）。
-pub fn spawn_all(state: &Arc<AppState>) {
+pub fn spawn_all(state: &Arc<AppState>, shutdown: &watch::Receiver<bool>) {
     // 拨号协调器先挂上 AppState：之后任何入口（同步接口 / 异步任务 /
     // 开关变化）都能 `kick()` 立刻跑一轮协调，不必等 15 秒节拍。
     crate::runtime::dialer::supervisor().arm(state.clone());
-    spawn_urc(state, URC_INTERVAL);
-    spawn_netprov(state, NETPROV_INTERVAL);
+    spawn_urc(state, URC_INTERVAL, shutdown);
+    spawn_netprov(state, NETPROV_INTERVAL, shutdown);
     // 拨号决策（含 AT 路径的自动重拨）已全部并入 netprov 循环里的
     // `dialer::supervisor().reconcile()`：一个模组一个意图、一张退避表，
     // 不再有第二个「自动拨号守护」独立决策。
-    spawn_push(state, state.cfg.server.push_interval);
-    spawn_traffic(state, state.cfg.server.traffic_interval);
-    spawn_quota(state, QUOTA_INTERVAL);
+    spawn_push(state, state.cfg.server.push_interval, shutdown);
+    spawn_traffic(state, state.cfg.server.traffic_interval, shutdown);
+    spawn_quota(state, QUOTA_INTERVAL, shutdown);
     if state.cfg.server.change_interval > 0 {
-        spawn_change(state, state.cfg.server.change_interval);
+        spawn_change(state, state.cfg.server.change_interval, shutdown);
     } else {
         log::info!("change_interval<=0：不启用后台采样，仅查询时顺手记录波动");
     }
-    spawn_hotplug_notify(state, state.cfg.server.scan_interval);
+    spawn_hotplug_notify(state, state.cfg.server.scan_interval, shutdown);
     let every =
         crate::config::parse_duration(&state.cfg.sim.hotswap_interval, Duration::from_secs(20));
-    spawn_sim_watch(state, every);
+    spawn_sim_watch(state, every, shutdown);
     if !state.cfg.server.log_file.trim().is_empty() {
-        spawn_logs(state, LOG_INTERVAL);
+        spawn_logs(state, LOG_INTERVAL, shutdown);
     }
 }
 
@@ -82,6 +92,19 @@ pub(crate) const VIEWER_WINDOW_S: i64 = 60;
 /// 同一个列表，重读一次就够，反复读只会把串口占满。
 const SMS_REFRESH_MIN_GAP: Duration = Duration::from_secs(10);
 
+/// URC 循环的本地状态（跨拍保留）。
+#[derive(Default)]
+struct UrcLocal {
+    /// 已经做过「开机首读短信」的模组（每会话一次）。
+    sms_boot_read: std::collections::HashSet<u32>,
+    /// 每个模组：已见过的类别（首见记一条 info，便于排障时知道这台模组会发什么）
+    seen: HashMap<u32, Vec<UrcKind>>,
+    /// 每个模组：上次洪水告警时刻（累计丢弃数是排障第一个该看的数）
+    last_drop_warn: HashMap<u32, Instant>,
+    /// 每个模组：上次因 `+CMTI` 重读短信的时刻（防批量到达时反复读）
+    last_sms_read: HashMap<u32, Instant>,
+}
+
 /// URC 消费循环：把过滤层暂存的主动上报折算成脏标记，驱动巡检加速。
 ///
 /// 边界（与其它循环一脉相承）：
@@ -97,65 +120,70 @@ const SMS_REFRESH_MIN_GAP: Duration = Duration::from_secs(10);
 ///
 /// 换来的收益：拔卡 / 插卡不用等 `hotswap_interval` 整轮，注册态变化不用等
 /// `network_interval`，新短信不用手动刷页面 —— 两者都变成「下一拍就查」。
-fn spawn_urc(state: &Arc<AppState>, interval: u64) {
+fn spawn_urc(state: &Arc<AppState>, interval: u64, shutdown: &watch::Receiver<bool>) {
     let state = state.clone();
-    crate::runtime::supervise("urc", move || {
-        // 每个模组：已见过的类别（首见记一条 info，便于排障时知道这台模组会发什么）
-        let mut seen: HashMap<u32, Vec<UrcKind>> = HashMap::new();
-        // 每个模组：上次洪水告警时刻（累计丢弃数是排障第一个该看的数）
-        let mut last_drop_warn: HashMap<u32, std::time::Instant> = HashMap::new();
-        // 每个模组：上次因 `+CMTI` 重读短信的时刻（防批量到达时反复读）
-        let mut last_sms_read: HashMap<u32, std::time::Instant> = HashMap::new();
-        loop {
-            std::thread::sleep(Duration::from_secs(interval.max(1)));
-            for modem in state.mgr.all() {
-                if !modem.is_running() {
-                    continue;
-                }
-                // 主动把 `+CMTI` 上报打开：MT5700 掉电后 CNMI 回到默认（0,0,0,0,0），
-                // 不 arm 就永远没有 +CMTI，而「读短信」又只在收到 +CMTI 或用户点页面时
-                // 发生 —— 死循环，重启后新短信既不进页面也不推微信。
-                // 这个调用自带两道闸（只碰 MT5700/FM350、每会话一次），
-                // 后续每一拍都是原子的 bool 读，不再占串口。
-                modem.ensure_sms_urc();
-                let lines = modem.take_urc_lines();
-                if !lines.is_empty() {
-                    let act = crate::modem::model::urc_actions(&lines);
-                    if act.sim_dirty {
-                        modem.mark_sim_dirty();
-                    }
-                    if act.net_dirty {
-                        modem.mark_net_dirty();
-                    }
-                    for raw in &act.cusd {
-                        push_cusd(&state, &modem, raw);
-                    }
-                    if act.sms_dirty {
-                        refresh_sms_on_urc(&state, &modem, &mut last_sms_read);
-                    }
-                    log_urc(&modem, &lines, seen.entry(modem.id).or_default());
-                }
-                // 队列空也可能是被洪水阈值丢空了：丢弃数照样要看
-                let dropped = modem.urc_dropped();
-                if dropped > 0 {
-                    let now = std::time::Instant::now();
-                    let due = last_drop_warn
-                        .get(&modem.id)
-                        .map(|t| now.saturating_duration_since(*t) >= URC_DROP_WARN_EVERY)
-                        .unwrap_or(true);
-                    if due {
-                        last_drop_warn.insert(modem.id, now);
-                        log::warn!(
-                            "模组 id={} 的 URC 已被洪水阈值累计丢弃 {} 行（上限 60 行/秒）：\
-                             主动上报在被垃圾行淹没，相关加速会失灵",
-                            modem.id,
-                            dropped
-                        );
-                    }
-                }
+    periodic::spawn(
+        Spec::new("urc", Duration::from_secs(interval.max(1))),
+        UrcLocal::default(),
+        move |local| urc_tick(&state, local),
+        shutdown.clone(),
+    );
+}
+
+fn urc_tick(state: &Arc<AppState>, local: &mut UrcLocal) {
+    for modem in state.mgr.all() {
+        if !modem.is_running() {
+            continue;
+        }
+        // 主动把 `+CMTI` 上报打开：MT5700 掉电后 CNMI 回到默认（0,0,0,0,0），
+        // 不 arm 就永远没有 +CMTI，而「读短信」又只在收到 +CMTI 或用户点页面时
+        // 发生 —— 死循环，重启后新短信既不进页面也不推微信。
+        // 这个调用自带两道闸（只碰 MT5700/FM350、每会话一次），
+        // 后续每一拍都是原子的 bool 读，不再占串口。
+        modem.ensure_sms_urc();
+        // 开机/复位后的首读：卡里已有的未读短信不会主动上报，没人开页面
+        // 就永远不会进列表、不会推微信。每模组每进程只做一次（`refresh_sms_on_urc`
+        // 自带 10 秒节流，且会顺带推送页面与微信）。
+        if local.sms_boot_read.insert(modem.id) {
+            refresh_sms_on_urc(state, &modem, &mut local.last_sms_read);
+        }
+        let lines = modem.take_urc_lines();
+        if !lines.is_empty() {
+            let act = crate::modem::model::urc_actions(&lines);
+            if act.sim_dirty {
+                modem.mark_sim_dirty();
+            }
+            if act.net_dirty {
+                modem.mark_net_dirty();
+            }
+            for raw in &act.cusd {
+                push_cusd(state, &modem, raw);
+            }
+            if act.sms_dirty {
+                refresh_sms_on_urc(state, &modem, &mut local.last_sms_read);
+            }
+            log_urc(&modem, &lines, local.seen.entry(modem.id).or_default());
+        }
+        // 队列空也可能是被洪水阈值丢空了：丢弃数照样要看
+        let dropped = modem.urc_dropped();
+        if dropped > 0 {
+            let now = Instant::now();
+            let due = local
+                .last_drop_warn
+                .get(&modem.id)
+                .map(|t| now.saturating_duration_since(*t) >= URC_DROP_WARN_EVERY)
+                .unwrap_or(true);
+            if due {
+                local.last_drop_warn.insert(modem.id, now);
+                log::warn!(
+                    "模组 id={} 的 URC 已被洪水阈值累计丢弃 {} 行（上限 60 行/秒）：\
+                     主动上报在被垃圾行淹没，相关加速会失灵",
+                    modem.id,
+                    dropped
+                );
             }
         }
-    });
+    }
 }
 
 /// 解析一条 `+CUSD:` 原文，写进模组缓存并推给页面。
@@ -177,11 +205,11 @@ fn push_cusd(state: &AppState, modem: &Modem, raw: &str) {
 /// 节流 [`SMS_REFRESH_MIN_GAP`]：群发短信时 `+CMTI` 会连着来，每一条都重读一轮
 /// `AT+CMGL` 会把串口占满。读失败不清缓存（旧列表比空列表诚实），只记日志。
 fn refresh_sms_on_urc(
-    state: &AppState,
+    state: &Arc<AppState>,
     modem: &Modem,
-    last_read: &mut HashMap<u32, std::time::Instant>,
+    last_read: &mut HashMap<u32, Instant>,
 ) {
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let recent = last_read
         .get(&modem.id)
         .map(|t| now.saturating_duration_since(*t) < SMS_REFRESH_MIN_GAP)
@@ -192,11 +220,18 @@ fn refresh_sms_on_urc(
     last_read.insert(modem.id, now);
     match modem.read_sms() {
         Ok(list) => {
-            // 企业微信推送放在页面广播**之前**：它可能跑 15 秒 curl（同步），
-            // 先推页面再发微信，页面的即时性不受公网往返影响
-            let pushed = state.wechat.push_new_sms(modem.id, &list);
-            if pushed > 0 {
-                log::info!("模组 id={} 的新短信已推送到微信（{} 条）", modem.id, pushed);
+            // 企业微信推送走**独立阻塞任务**：一次 curl 最长 15 秒，放在 URC
+            // 拍里会把下一拍（置脏/短信重读）整体推迟。先推页面，再后台发微信。
+            {
+                let st = state.clone();
+                let id = modem.id;
+                let batch = list.clone();
+                crate::runtime::spawn_blocking_detached("wechat-push", move || {
+                    let pushed = st.wechat.push_new_sms(id, &batch);
+                    if pushed > 0 {
+                        log::info!("模组 id={id} 的新短信已推送到微信（{pushed} 条）");
+                    }
+                });
             }
             super::push::push_sms(state, modem, &list);
             super::push::push_smscount(state, modem);
@@ -211,12 +246,7 @@ fn log_urc(modem: &Modem, lines: &[UrcLine], seen: &mut Vec<UrcKind>) {
     for s in &stats {
         if !seen.contains(&s.kind) {
             seen.push(s.kind);
-            log::info!(
-                "模组 id={} 首次收到 URC {:?}：{}",
-                modem.id,
-                s.kind,
-                s.first
-            );
+            log::info!("模组 id={} 首次收到 URC {:?}：{}", modem.id, s.kind, s.first);
         }
     }
     let detail = stats
@@ -232,35 +262,49 @@ fn log_urc(modem: &Modem, lines: &[UrcLine], seen: &mut Vec<UrcKind>) {
     );
 }
 
+/// 热插拔通知循环的本地状态。
+#[derive(Default)]
+struct HotplugLocal {
+    last: Option<Vec<(u32, String, String)>>,
+}
+
 /// 模组列表变化时推 `modems`（热插拔 / 身份信息刷新后调用）。
 ///
 /// 与查询驱动的循环无关：靠比对「模组签名」发现变化，不占串口。
 /// 节拍与巡检一致（`scan_interval`，默认 3 秒）。
-fn spawn_hotplug_notify(state: &Arc<AppState>, interval: i64) {
+fn spawn_hotplug_notify(state: &Arc<AppState>, interval: i64, shutdown: &watch::Receiver<bool>) {
     let every = if interval <= 0 { 3 } else { interval as u64 };
     let state = state.clone();
-    crate::runtime::supervise("hotplug", move || {
-        let mut last = signature(&state);
-        loop {
-            std::thread::sleep(Duration::from_secs(every));
-            // 巡检回收掉的模组：它们的状态缓存要跟着清。
-            //
-            // 放在推送判断**之前** —— 清缓存不该受「有没有人连着 WebSocket」影响，
-            // 否则 LuCI 的 HTTP 轮询用户（连不上 WS）那边会一直攒着已拔掉模组的条目。
-            // `forget` 此前一直是 `#[allow(dead_code)]`：终于有调用方了。
-            for id in state.mgr.take_reaped() {
-                state.cache.forget(id);
-            }
-            if state.ws.client_count() == 0 {
-                continue;
-            }
-            let now = signature(&state);
-            if now != last {
-                last = now;
-                super::push::push_modems(&state);
-            }
-        }
-    });
+    periodic::spawn(
+        Spec::new("hotplug", Duration::from_secs(every)),
+        HotplugLocal::default(),
+        move |local| hotplug_tick(&state, local),
+        shutdown.clone(),
+    );
+}
+
+fn hotplug_tick(state: &AppState, local: &mut HotplugLocal) {
+    // 巡检回收掉的模组：它们的状态缓存要跟着清。
+    //
+    // 放在推送判断**之前** —— 清缓存不该受「有没有人连着 WebSocket」影响，
+    // 否则 LuCI 的 HTTP 轮询用户（连不上 WS）那边会一直攒着已拔掉模组的条目。
+    for id in state.mgr.take_reaped() {
+        state.cache.forget(id);
+    }
+    // 第一拍只建基线：启动时不推（旧实现也是先 sleep 再比对）
+    let Some(prev) = local.last.take() else {
+        local.last = Some(signature(state));
+        return;
+    };
+    if state.ws.client_count() == 0 {
+        local.last = Some(prev);
+        return;
+    }
+    let now = signature(state);
+    if now != prev {
+        super::push::push_modems(state);
+    }
+    local.last = Some(now);
 }
 
 /// 模组列表签名（id + 口 + 型号）：任一项变了就算「列表变了」。
@@ -273,42 +317,51 @@ fn signature(state: &AppState) -> Vec<(u32, String, String)> {
         .collect()
 }
 
+/// 信号 / 网络周期推送的本地状态。
+#[derive(Default)]
+struct PushLocal {
+    last_net: HashMap<u32, i64>,
+    last_modem: HashMap<u32, i64>,
+}
+
 /// 信号 / 网络周期推送：没有主动客户端时整轮跳过，完全不碰串口。
 ///
 /// 网络状态按 `network_interval` 节流（它一次要好几个 AT 往返，不能跟信号同节拍）。
-fn spawn_push(state: &Arc<AppState>, interval: i64) {
+fn spawn_push(state: &Arc<AppState>, interval: i64, shutdown: &watch::Receiver<bool>) {
     if interval <= 0 {
         log::warn!("push_interval<=0：不启用周期推送，仅靠页面主动查询刷新");
         return;
     }
     let state = state.clone();
-    crate::runtime::supervise("push", move || {
-        let mut last_net: HashMap<u32, i64> = HashMap::new();
-        let mut last_modem: HashMap<u32, i64> = HashMap::new();
-        loop {
-            std::thread::sleep(Duration::from_secs(interval as u64));
-            // 有 WebSocket 客户端，或最近有人拉过 HTTP 接口（LuCI 的轮询）：
-            // 两类前端都算「有人在看」，别再只认 WS（见 VIEWER_WINDOW_S）。
-            if !state.viewer_active(VIEWER_WINDOW_S) {
-                continue;
-            }
-            let net_due = network_due(&state, &mut last_net);
-            for modem in state.mgr.all() {
-                if !modem.is_running() {
-                    continue;
-                }
-                super::push::push_signal(&state, &modem);
-                if net_due.contains(&modem.id) {
-                    super::push::push_network(&state, &modem);
-                }
-                // SIM / 硬件参数按分钟级节流（换卡才会变，不跟秒级节拍抢串口），
-                // 且只在缓存里还没有时才立刻补一次 —— 页面刚打开时靠它填首屏。
-                if modem_due(&state, &mut last_modem, &modem) {
-                    super::push::push_modem(&state, &modem);
-                }
-            }
+    periodic::spawn(
+        Spec::new("push", Duration::from_secs(interval as u64)),
+        PushLocal::default(),
+        move |local| push_tick(&state, local),
+        shutdown.clone(),
+    );
+}
+
+fn push_tick(state: &AppState, local: &mut PushLocal) {
+    // 有 WebSocket 客户端，或最近有人拉过 HTTP 接口（LuCI 的轮询）：
+    // 两类前端都算「有人在看」，别再只认 WS（见 VIEWER_WINDOW_S）。
+    if !state.viewer_active(VIEWER_WINDOW_S) {
+        return;
+    }
+    let net_due = network_due(state, &mut local.last_net);
+    for modem in state.mgr.all() {
+        if !modem.is_running() {
+            continue;
         }
-    });
+        super::push::push_signal(state, &modem);
+        if net_due.contains(&modem.id) {
+            super::push::push_network(state, &modem);
+        }
+        // SIM / 硬件参数按分钟级节流（换卡才会变，不跟秒级节拍抢串口），
+        // 且只在缓存里还没有时才立刻补一次 —— 页面刚打开时靠它填首屏。
+        if modem_due(state, &mut local.last_modem, &modem) {
+            super::push::push_modem(state, &modem);
+        }
+    }
 }
 
 /// 本轮该不该刷 `modem` 块（SIM / 硬件参数）。
@@ -318,12 +371,8 @@ fn spawn_push(state: &Arc<AppState>, interval: i64) {
 /// - 距上次刷新已超过 [`super::push::MODEM_REFRESH_EVERY`]。
 ///
 /// 「没采过就立刻采」这一条是有意的：否则 LuCI 首屏的 SIM 卡信息要干等 5 分钟。
-fn modem_due(
-    state: &AppState,
-    last: &mut HashMap<u32, i64>,
-    modem: &crate::modem::model::Modem,
-) -> bool {
-    let now = crate::logging::unix_now();
+fn modem_due(state: &AppState, last: &mut HashMap<u32, i64>, modem: &Modem) -> bool {
+    let now = unix_now();
     let prev = last.get(&modem.id).copied().unwrap_or(0);
     let never = state.cache.get("modem", modem.id).is_none();
     if never || now - prev >= super::push::MODEM_REFRESH_EVERY {
@@ -337,40 +386,43 @@ fn modem_due(
 ///
 /// 速度是「计数器差分」算出来的：采样越规律、间隔越短，读数越实时。
 /// 有人看的时候顺带评估一次配额 —— 超限能立刻断，不用等 60 秒的配额循环。
-fn spawn_traffic(state: &Arc<AppState>, interval: i64) {
+fn spawn_traffic(state: &Arc<AppState>, interval: i64, shutdown: &watch::Receiver<bool>) {
     if interval <= 0 {
         log::warn!("traffic_interval<=0：不采样实时速率");
         return;
     }
     let state = state.clone();
-    crate::runtime::supervise("traffic", move || loop {
-        std::thread::sleep(Duration::from_secs(interval as u64));
-        if !state.viewer_active(VIEWER_WINDOW_S) {
-            continue;
-        }
-        for modem in state.mgr.all() {
-            if !modem.is_running() {
-                continue;
+    periodic::spawn(
+        Spec::new("traffic", Duration::from_secs(interval as u64)),
+        (),
+        move |_| {
+            if !state.viewer_active(VIEWER_WINDOW_S) {
+                return;
             }
-            super::push::push_traffic(&state, &modem);
-            // 有人看的时候顺带评估配额：超限不用等下一轮配额循环
-            super::quota::evaluate(&state, &modem);
-        }
-    });
+            for modem in state.mgr.all() {
+                if !modem.is_running() {
+                    continue;
+                }
+                super::push::push_traffic(&state, &modem);
+                // 有人看的时候顺带评估配额：超限不用等下一轮配额循环
+                super::quota::evaluate(&state, &modem);
+            }
+        },
+        shutdown.clone(),
+    );
 }
 
 /// 配额采样循环：**不看有没有客户端在线**。
 ///
 /// 启动先跑一轮，把上次退出时「已限制」的状态恢复上（模组可能已经重新拨上了）。
-fn spawn_quota(state: &Arc<AppState>, interval: u64) {
+fn spawn_quota(state: &Arc<AppState>, interval: u64, shutdown: &watch::Receiver<bool>) {
     let state = state.clone();
-    crate::runtime::supervise("quota", move || {
-        quota_tick_all(&state);
-        loop {
-            std::thread::sleep(Duration::from_secs(interval));
-            quota_tick_all(&state);
-        }
-    });
+    periodic::spawn(
+        Spec::new("quota", Duration::from_secs(interval)).immediate(),
+        (),
+        move |_| quota_tick_all(&state),
+        shutdown.clone(),
+    );
 }
 
 /// 一轮配额评估（每个在跑的模组一次）。
@@ -384,79 +436,104 @@ pub fn quota_tick_all(state: &AppState) {
     }
 }
 
+/// 后台采样循环的本地状态。
+#[derive(Default)]
+struct ChangeLocal {
+    last_net: HashMap<u32, i64>,
+}
+
 /// 后台采样循环：只在**没有主动客户端**时跑，让采样历史保持连续。
 ///
 /// 有人看的时候查询会顺手记录（`handlers/signal.rs` 等），没必要重复占串口。
-fn spawn_change(state: &Arc<AppState>, interval: i64) {
+fn spawn_change(state: &Arc<AppState>, interval: i64, shutdown: &watch::Receiver<bool>) {
     let state = state.clone();
-    crate::runtime::supervise("change", move || {
-        let mut last_net: HashMap<u32, i64> = HashMap::new();
-        loop {
-            std::thread::sleep(Duration::from_secs(interval as u64));
-            // 只在没人在看时补采样：有人看的时候查询会顺手记录，不必重复占串口
-            if state.viewer_active(VIEWER_WINDOW_S) {
-                continue;
-            }
-            let net_due = network_due(&state, &mut last_net);
-            for modem in state.mgr.all() {
-                if !modem.is_running() {
-                    continue;
-                }
-                super::push::push_signal(&state, &modem);
-                if net_due.contains(&modem.id) {
-                    super::push::push_network(&state, &modem);
-                }
-            }
+    periodic::spawn(
+        Spec::new("change", Duration::from_secs(interval as u64)),
+        ChangeLocal::default(),
+        move |local| change_tick(&state, local),
+        shutdown.clone(),
+    );
+}
+
+fn change_tick(state: &AppState, local: &mut ChangeLocal) {
+    // 只在没人在看时补采样：有人看的时候查询会顺手记录，不必重复占串口
+    if state.viewer_active(VIEWER_WINDOW_S) {
+        return;
+    }
+    let net_due = network_due(state, &mut local.last_net);
+    for modem in state.mgr.all() {
+        if !modem.is_running() {
+            continue;
         }
-    });
+        super::push::push_signal(state, &modem);
+        if net_due.contains(&modem.id) {
+            super::push::push_network(state, &modem);
+        }
+    }
 }
 
 /// SIM 热插拔巡检：`[sim] hotswap_interval` 是「没有 URC 时的兜底轮询间隔」。
 ///
 /// 循环本身跑得比较密（`SIM_WATCH_TICK`），但**只有到点或收到 URC 置脏才真去读 AT** ——
 /// 这样拔卡能秒级发现，平时也不会一直占串口。写 `"0s"` = 关掉检查。
-fn spawn_sim_watch(state: &Arc<AppState>, every: Duration) {
+fn spawn_sim_watch(state: &Arc<AppState>, every: Duration, shutdown: &watch::Receiver<bool>) {
     if every.is_zero() {
         log::info!("hotswap_interval=0：不检查 SIM 热插拔");
         return;
     }
     let state = state.clone();
-    crate::runtime::supervise("sim-watch", move || loop {
-        std::thread::sleep(crate::modem::model::SIM_WATCH_TICK);
-        for modem in state.mgr.all() {
-            if !modem.is_running() {
-                continue;
-            }
-            let now = std::time::Instant::now();
-            if !modem.sim_due(every, now) {
-                continue;
-            }
-            let kind = modem.check_sim_hotswap(state.cfg.sim.hotswap_reset);
-            if !kind.is_empty() {
-                // 换卡 / 拔卡：旧卡的短信缓存不能留着（页面上会挂着别人的短信）
-                modem.clear_sms_cache();
-                super::push::push_sms(&state, &modem, &[]);
-                super::push::push_smscount(&state, &modem);
-                super::push::push_sim(&state, &modem, &kind);
-            }
+    periodic::spawn(
+        Spec::new("sim-watch", crate::modem::model::SIM_WATCH_TICK),
+        (),
+        move |_| sim_watch_tick(&state, every),
+        shutdown.clone(),
+    );
+}
+
+fn sim_watch_tick(state: &AppState, every: Duration) {
+    for modem in state.mgr.all() {
+        if !modem.is_running() {
+            continue;
         }
-    });
+        let now = Instant::now();
+        if !modem.sim_due(every, now) {
+            continue;
+        }
+        let kind = modem.check_sim_hotswap(state.cfg.sim.hotswap_reset);
+        if !kind.is_empty() {
+            // 换卡 / 拔卡：旧卡的短信缓存不能留着（页面上会挂着别人的短信）
+            modem.clear_sms_cache();
+            super::push::push_sms(state, &modem, &[]);
+            super::push::push_smscount(state, &modem);
+            super::push::push_sim(state, &modem, &kind);
+        }
+    }
+}
+
+/// 日志推送的本地状态（`LogPusher` 首次执行时创建）。
+#[derive(Default)]
+struct LogsLocal {
+    pusher: Option<super::logtail::LogPusher>,
 }
 
 /// 日志增量推送：有客户端在线才读文件。
-fn spawn_logs(state: &Arc<AppState>, interval: u64) {
+fn spawn_logs(state: &Arc<AppState>, interval: u64, shutdown: &watch::Receiver<bool>) {
     let state = state.clone();
-    crate::runtime::supervise("logs", move || {
-        let mut pusher = super::logtail::LogPusher::new(&state.cfg.server.log_file);
-        loop {
-            std::thread::sleep(Duration::from_secs(interval));
+    periodic::spawn(
+        Spec::new("logs", Duration::from_secs(interval)),
+        LogsLocal::default(),
+        move |local| {
             if state.ws.client_count() == 0 {
-                continue;
+                return;
             }
+            let pusher = local
+                .pusher
+                .get_or_insert_with(|| super::logtail::LogPusher::new(&state.cfg.server.log_file));
             let lines = pusher.read_new();
             super::push::push_logs(&state, &lines);
-        }
-    });
+        },
+        shutdown.clone(),
+    );
 }
 
 /// 本轮该查网络状态的模组（按 `network_interval` 节流，每个模组独立计时）。
@@ -482,7 +559,7 @@ fn network_due(state: &AppState, last: &mut HashMap<u32, i64>) -> Vec<u32> {
     due
 }
 
-/// 后台线程总数（供启动日志与单测核对接线是否齐全）。
+/// 后台循环总数（供启动日志与单测核对接线是否齐全）。
 ///
 /// 与 `spawn_all` 的接线逐项对应，顺序也一致：
 /// - 恒定 6 个：urc / netprov / push / traffic / quota / hotplug；
@@ -491,7 +568,7 @@ fn network_due(state: &AppState, last: &mut HashMap<u32, i64>) -> Vec<u32> {
 /// - `logs`：`log_file` 非空。
 ///
 /// `schedule` 不在其中：它由 `http::serve` 单独接线，不计入本函数。
-pub fn thread_count(state: &AppState) -> usize {
+pub fn loop_count(state: &AppState) -> usize {
     let mut n = 6; // urc / netprov / push / traffic / quota / hotplug
     if state.cfg.server.change_interval > 0 {
         n += 1;
@@ -515,21 +592,20 @@ pub fn thread_count(state: &AppState) -> usize {
 /// - `diff_plan` 一条都不出时连 `uci commit` 都不跑（零写入 ⇒ 零 reload）；
 /// - `auto_wan` 关着 / 没有 `uci`（非 OpenWrt）时**建接口**那段空操作，只记 debug；
 /// - 但拨号器托管**照跑**：那两个开关管的是「建不建接口」，不是「谁拨号」。
-fn spawn_netprov(state: &Arc<AppState>, interval: u64) {
+fn spawn_netprov(state: &Arc<AppState>, interval: u64, shutdown: &watch::Receiver<bool>) {
     let state = state.clone();
-    crate::runtime::supervise("netprov", move || {
-        // 先跑一轮再进节拍（quota 循环同一模式）：启动时 HTTP 已就绪、后台
-        // discover 正在收尾，立即跑一轮能让「已经就绪的路径」早 15 秒生效 ——
-        // 接口早建起来，同一轮里的拨号器托管也早 15 秒看到模组（否则插上
-        // QMI/MBIM 模组后要干等一个节拍周期拨号器才可能启动）。
-        // 模组还没就绪时这一轮是空操作（`is_running` / uci diff 都会拦），
-        // 下一节拍自然补上。
-        crate::netprov::provision::run_once(&state);
-        loop {
-            std::thread::sleep(Duration::from_secs(interval.max(1)));
-            crate::netprov::provision::run_once(&state);
-        }
-    });
+    // 先跑一轮再进节拍（quota 循环同一模式）：启动时 HTTP 已就绪、后台
+    // discover 正在收尾，立即跑一轮能让「已经就绪的路径」早 15 秒生效 ——
+    // 接口早建起来，同一轮里的拨号器托管也早 15 秒看到模组（否则插上
+    // QMI/MBIM 模组后要干等一个节拍周期拨号器才可能启动）。
+    // 模组还没就绪时这一轮是空操作（`is_running` / uci diff 都会拦），
+    // 下一节拍自然补上。
+    periodic::spawn(
+        Spec::new("netprov", Duration::from_secs(interval.max(1))).immediate(),
+        (),
+        move |_| crate::netprov::provision::run_once(&state),
+        shutdown.clone(),
+    );
 }
 
 #[cfg(test)]

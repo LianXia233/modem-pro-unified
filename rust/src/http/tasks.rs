@@ -40,6 +40,13 @@ const KEEP_DONE: Duration = Duration::from_secs(600);
 
 /// 最多保留多少个任务（防止长时间运行后无限增长）。
 const MAX_TASKS: usize = 64;
+/// 同时**在跑**的任务上限。
+///
+/// 每个任务都会占一条阻塞池线程并排队抢串口；旧实现只在 `gc()` 里淘汰
+/// **已结束**任务，不同 key 的慢任务可以无限堆积（扫小区 × N 台模组、
+/// 每台再来几个），把串口排到几分钟后。满员时直接回失败，让页面知道
+/// 「现在忙，稍后再试」，而不是静默排队。
+const MAX_ACTIVE: usize = 16;
 
 /// 任务状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -313,11 +320,24 @@ impl Registry {
                 );
                 return t;
             }
+            let active = map.values().filter(|t| t.is_active()).count();
+            if active >= MAX_ACTIVE {
+                let t = task.clone();
+                map.insert(id, t.clone());
+                drop(map);
+                t.finish(
+                    State::Failed,
+                    None,
+                    Some(format!("同时运行的任务已达 {MAX_ACTIVE} 个，请稍后再试")),
+                );
+                return t;
+            }
             map.insert(id, task.clone());
         }
 
         let worker = task.clone();
-        std::thread::spawn(move || {
+        // 任务体是同步业务（AT/串口），投递到 Tokio 阻塞池；没有运行时则退回临时线程。
+        crate::runtime::spawn_blocking_detached("task-worker", move || {
             worker.run();
             let outcome =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(worker.clone())));
@@ -359,7 +379,7 @@ impl Registry {
             .filter(|t| !active_only || t.is_active())
             .map(|t| t.view())
             .collect();
-        out.sort_by(|a, b| b.elapsed_ms.cmp(&a.elapsed_ms));
+        out.sort_by_key(|t| std::cmp::Reverse(t.elapsed_ms));
         out
     }
 

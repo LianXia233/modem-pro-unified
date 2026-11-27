@@ -349,6 +349,8 @@ mod tests {
     }
 
     /// 带接口名 / 协议号的端口（A-P2-16 的判据输入）。
+    // 测试夹具：8 个字段逐一对应 sysfs 端口描述，拆成结构体只会让用例更难读。
+    #[allow(clippy::too_many_arguments)]
     fn pn(
         path: &str,
         dev: &str,

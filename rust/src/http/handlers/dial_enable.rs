@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::config::patch;
 use crate::error::Result;

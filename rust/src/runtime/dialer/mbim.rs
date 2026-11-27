@@ -112,7 +112,7 @@ pub fn close(transaction: u32) -> Vec<u8> {
     simple_frame(MSG_CLOSE, transaction, &[])
 }
 
-/// 组一条 `COMMAND_MSG`。
+/// 组一条 `COMMAND_MSG`（不分片；测试与单帧场景用）。
 pub fn command(transaction: u32, service: &[u8; 16], cid: u32, kind: u32, info: &[u8]) -> Vec<u8> {
     let len = COMMAND_HEADER_LEN + info.len();
     let mut out = Vec::with_capacity(len);
@@ -130,15 +130,65 @@ pub fn command(transaction: u32, service: &[u8; 16], cid: u32, kind: u32, info: 
     out
 }
 
-/// 从缓冲区取一帧（半截返回 `None`，坏长度直接丢弃头部 4 字节重同步）。
-pub fn take(buf: &mut Vec<u8>) -> Option<Message> {
+/// 按 `MaxControlTransfer` 把一条命令切成若干分片帧（MBIM 1.0 §9.5）。
+///
+/// 首片带 48 字节头（含 service / CID / type / **整条 info 的总长度**），
+/// 后续分片只有 20 字节（12 消息头 + 8 分片头）后接数据。
+/// `info` 放得下时返回单帧，与 [`command`] 字节完全一致。
+pub fn command_frames(
+    transaction: u32,
+    service: &[u8; 16],
+    cid: u32,
+    kind: u32,
+    info: &[u8],
+    max_transfer: usize,
+) -> Vec<Vec<u8>> {
+    let max = max_transfer.clamp(COMMAND_HEADER_LEN + 1, 60 * 1024);
+    let first_cap = max - COMMAND_HEADER_LEN;
+    let cont_cap = max - 20;
+    if info.len() <= first_cap || cont_cap == 0 {
+        return vec![command(transaction, service, cid, kind, info)];
+    }
+    let mut sizes = vec![first_cap];
+    let mut left = info.len() - first_cap;
+    while left > 0 {
+        let take = cont_cap.min(left);
+        sizes.push(take);
+        left -= take;
+    }
+    let total = sizes.len() as u32;
+    let mut frames = Vec::with_capacity(sizes.len());
+    let mut pos = 0usize;
+    for (i, size) in sizes.iter().copied().enumerate() {
+        let chunk = &info[pos..pos + size];
+        pos += size;
+        let head = if i == 0 { COMMAND_HEADER_LEN } else { 20 };
+        let mut out = Vec::with_capacity(head + size);
+        out.extend_from_slice(&MSG_COMMAND.to_le_bytes());
+        out.extend_from_slice(&((head + size) as u32).to_le_bytes());
+        out.extend_from_slice(&transaction.to_le_bytes());
+        out.extend_from_slice(&total.to_le_bytes());
+        out.extend_from_slice(&(i as u32).to_le_bytes());
+        if i == 0 {
+            out.extend_from_slice(service);
+            out.extend_from_slice(&cid.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            // 整条 InformationBuffer 的总长度（不是本片长度）
+            out.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(chunk);
+        frames.push(out);
+    }
+    frames
+}
+
+/// 从缓冲区取一帧原始字节（半截返回 `None`，坏长度逐字节重同步）。
+fn take_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
     loop {
         if buf.len() < 12 {
             return None;
         }
-        let kind = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-        let transaction = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
         // 长度必须 >= 头、且不超过一个合理的控制传输上限（8 KiB）。
         // 坏长度说明流错位了：**每次只丢 1 字节**再找（B-P2-12）。
         // 按 4 字节跳会跳过「恰好对齐」的合法帧头（USB 聚合/短包边界上很常见），
@@ -150,10 +200,158 @@ pub fn take(buf: &mut Vec<u8>) -> Option<Message> {
         if buf.len() < len {
             return None;
         }
-        let frame: Vec<u8> = buf.drain(..len).collect();
-        let body = if kind == MSG_COMMAND_DONE && frame.len() >= COMMAND_DONE_HEADER_LEN {
-            frame[COMMAND_DONE_HEADER_LEN..].to_vec()
-        } else if frame.len() > 12 {
+        return Some(buf.drain(..len).collect());
+    }
+}
+
+/// 从缓冲区取一帧（**不重组分片**；单帧场景与测试用）。
+pub fn take(buf: &mut Vec<u8>) -> Option<Message> {
+    let frame = take_frame(buf)?;
+    let kind = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let transaction = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+    let body = if kind == MSG_COMMAND_DONE && frame.len() >= COMMAND_DONE_HEADER_LEN {
+        frame[COMMAND_DONE_HEADER_LEN..].to_vec()
+    } else if frame.len() > 12 {
+        frame[12..].to_vec()
+    } else {
+        Vec::new()
+    };
+    Some(Message {
+        kind,
+        transaction,
+        body,
+    })
+}
+
+/// `COMMAND_DONE` 首片里 info 的起始偏移：
+/// 12（消息头）+ 8（分片头）+ 16（UUID）+ 4（CID）+ 4（status）+ 4（info_len）。
+const DONE_FIRST_INFO_OFFSET: usize = 48;
+
+/// MBIM 分片重组器（**仅用于 `COMMAND_DONE`**；indication 仍按单帧处理）。
+///
+/// 为什么要它：`MaxControlTransfer=4096` 时，长 `IP_CONFIGURATION`
+/// （多地址 + 多 DNS）或某些固件的 `COMMAND_DONE` 会被拆成多片。旧实现把
+/// 每一片都当成完整帧、从第 40 字节切 body —— 续片没有 UUID/CID/status 字段，
+/// 切出来是垃圾，最终表现为「地址/DNS 丢一半」或 status 误读。
+#[derive(Debug, Default)]
+pub struct Assembler {
+    started: bool,
+    total: u32,
+    next: u32,
+    transaction: u32,
+    status: u32,
+    full_len: u32,
+    info: Vec<u8>,
+}
+
+impl Assembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 消费一片；返回 `Ok(Some(msg))` 表示一条完整应答已就绪。
+    ///
+    /// 分片乱序 / 长度矛盾返回 `Err`（调用方应丢弃整组并继续扫描）。
+    fn add(&mut self, frame: &[u8]) -> Result<Option<Message>, String> {
+        if frame.len() < 20 {
+            return Err(format!("MBIM 分片太短：{}", frame.len()));
+        }
+        let total = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
+        let current = u32::from_le_bytes([frame[16], frame[17], frame[18], frame[19]]);
+        if total == 0 || total > 256 {
+            return Err(format!("MBIM 分片总数非法：{total}"));
+        }
+        // 单帧走原路径（与旧行为逐字节一致，避免给正常设备引入偏差）
+        if total == 1 && current == 0 {
+            self.reset();
+            let body = if frame.len() >= COMMAND_DONE_HEADER_LEN {
+                frame[COMMAND_DONE_HEADER_LEN..].to_vec()
+            } else {
+                Vec::new()
+            };
+            return Ok(Some(Message {
+                kind: MSG_COMMAND_DONE,
+                transaction: u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]),
+                body,
+            }));
+        }
+
+        if current == 0 {
+            if frame.len() < DONE_FIRST_INFO_OFFSET {
+                return Err(format!("MBIM 首片太短：{}", frame.len()));
+            }
+            self.reset();
+            self.started = true;
+            self.total = total;
+            self.next = 1;
+            self.transaction = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+            self.status = u32::from_le_bytes([frame[40], frame[41], frame[42], frame[43]]);
+            self.full_len = u32::from_le_bytes([frame[44], frame[45], frame[46], frame[47]]);
+            self.info
+                .extend_from_slice(&frame[DONE_FIRST_INFO_OFFSET..]);
+        } else {
+            if !self.started || current != self.next {
+                self.reset();
+                return Err(format!(
+                    "MBIM 分片乱序：got={current} want={}",
+                    self.next
+                ));
+            }
+            self.next += 1;
+            self.info.extend_from_slice(&frame[20..]);
+        }
+
+        if self.next >= self.total {
+            let info = if self.full_len as usize <= self.info.len() {
+                self.info[..self.full_len as usize].to_vec()
+            } else {
+                let got = self.info.len();
+                let want = self.full_len;
+                self.reset();
+                return Err(format!(
+                    "MBIM 重组后 info 不足：got={got} want={want}"
+                ));
+            };
+            let mut body = Vec::with_capacity(8 + info.len());
+            body.extend_from_slice(&self.status.to_le_bytes());
+            body.extend_from_slice(&(info.len() as u32).to_le_bytes());
+            body.extend_from_slice(&info);
+            let msg = Message {
+                kind: MSG_COMMAND_DONE,
+                transaction: self.transaction,
+                body,
+            };
+            self.reset();
+            Ok(Some(msg))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// 取一帧并完成 `COMMAND_DONE` 重组。
+///
+/// 坏分片（乱序 / 长度矛盾）会被丢弃并继续扫描下一帧，不会让读循环永久卡死。
+pub fn take_assembled(buf: &mut Vec<u8>, asm: &mut Assembler) -> Option<Message> {
+    loop {
+        let frame = take_frame(buf)?;
+        let kind = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        if kind == MSG_COMMAND_DONE {
+            match asm.add(&frame) {
+                Ok(Some(msg)) => return Some(msg),
+                Ok(None) => continue,
+                Err(_) => {
+                    // 整组作废，继续找下一帧头（已经由 take_frame 消费掉本片）
+                    continue;
+                }
+            }
+        }
+        let transaction = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+        let body = if frame.len() > 12 {
             frame[12..].to_vec()
         } else {
             Vec::new()
@@ -195,10 +393,15 @@ pub fn subscriber_ready(info: &[u8]) -> bool {
 
 /// 组装 `CONNECT` 的 SET 负载。
 ///
-/// 布局（`MBIM_CONNECT`，56 字节 + 变长字符串，全部小端）：
+/// 布局（`MBIM_CONNECT`，**60 字节**固定头 + 变长字符串，全部小端）：
 /// `session / activation / access{off,size} / user{off,size} / pass{off,size} /
-///  compression / auth / ip_type / context_uuid / nw_error`。
+///  compression / auth / ip_type / context_uuid`。
 /// offset 相对 **info buffer 起点**，字符串是 UTF-16LE（size 是字节数）。
+///
+/// `NwError` 只出现在设备回的 **CONNECT_DONE 应答**里（偏移 32），请求侧没有
+/// 这个字段。早先请求按 64 字节写（多塞了一个 nw_error），字符串 offset 全偏 4，
+/// 严格固件会回 `status=0xE`（invalid parameter）。对齐 libmbim / quectel-cm /
+/// openvohive 的 60 字节布局。
 pub fn connect_set(
     session: u32,
     activate: bool,
@@ -207,10 +410,9 @@ pub fn connect_set(
     pass: &str,
     ip_type: u32,
 ) -> Vec<u8> {
-    // 11 个 u32（session…ip_type）= 44，+ UUID 16，+ NwError 4 = **64**。
-    // 早先按 56 算会让所有字符串 offset 偏 8 字节，设备直接回
-    // `status=0xE`（invalid parameter）—— 单测里用真实布局断言过。
-    const BASE: usize = 64;
+    // 4(session)+4(activation)+8(access)+8(user)+8(pass)+4(compression)
+    // +4(auth)+4(ip_type)+16(UUID) = **60**
+    const BASE: usize = 60;
     let apn16: Vec<u8> = apn.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let user16: Vec<u8> = user.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
     let pass16: Vec<u8> = pass.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
@@ -232,7 +434,6 @@ pub fn connect_set(
     out.extend_from_slice(&AUTH_NONE.to_le_bytes());
     out.extend_from_slice(&ip_type.to_le_bytes());
     out.extend_from_slice(&UUID_CONTEXT_INTERNET);
-    out.extend_from_slice(&0u32.to_le_bytes()); // nw_error
     out.extend_from_slice(&apn16);
     out.extend_from_slice(&user16);
     out.extend_from_slice(&pass16);
@@ -245,13 +446,14 @@ pub fn connect_state(info: &[u8]) -> Option<u32> {
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// `CONNECT` 应答里的 `NwError`（最后 4 字节；排查「为什么激活失败」用）。
+/// `CONNECT` 应答里的 `NwError`（固定头偏移 32；排查「为什么激活失败」用）。
+///
+/// `MBIM_CONNECT_INFO` 固定头 36 字节：
+/// `session(0) / activation(4) / voice_call(8) / ip_type(12) / context_type(16..32)
+/// / nw_error(32)`。旧实现取「最后 4 字节」，对带尾部 padding 或 60 字节头的
+/// 固件会读到错误字段，页面出现随机 `nw_error`。
 pub fn connect_nw_error(info: &[u8]) -> Option<u32> {
-    let n = info.len();
-    if n < 4 {
-        return None;
-    }
-    info.get(n - 4..)
+    info.get(32..36)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
@@ -484,25 +686,24 @@ mod tests {
     #[test]
     fn connect_set_offsets_are_relative_to_info_buffer() {
         let info = connect_set(0, true, "ctnet", "", "", IP_TYPE_IPV4V6);
-        assert_eq!(info.len(), 64 + 10, "固定头 + APN 的 UTF-16");
+        assert_eq!(info.len(), 60 + 10, "固定头 + APN 的 UTF-16");
         assert_eq!(u32_at(&info, 0), 0); // session
         assert_eq!(u32_at(&info, 4), ACTIVATE);
-        // APN 紧跟在 64 字节固定头之后
-        assert_eq!(u32_at(&info, 8), 64);
+        // APN 紧跟在 60 字节固定头之后（请求里没有 NwError 字段）
+        assert_eq!(u32_at(&info, 8), 60);
         assert_eq!(u32_at(&info, 12), 10); // "ctnet" = 5 字符 × 2
                                            // user / pass 空：size 0，offset 仍指向「紧跟 APN 之后」（合法，设备不看空串）
-        assert_eq!(u32_at(&info, 16), 74);
+        assert_eq!(u32_at(&info, 16), 70);
         assert_eq!(u32_at(&info, 20), 0);
-        assert_eq!(u32_at(&info, 24), 74);
+        assert_eq!(u32_at(&info, 24), 70);
         assert_eq!(u32_at(&info, 28), 0);
         assert_eq!(u32_at(&info, 32), 0); // compression
         assert_eq!(u32_at(&info, 36), AUTH_NONE);
         assert_eq!(u32_at(&info, 40), IP_TYPE_IPV4V6);
         assert_eq!(&info[44..60], &UUID_CONTEXT_INTERNET);
-        assert_eq!(u32_at(&info, 60), 0); // nw_error
-                                          // 字符串是 UTF-16LE
+        // 字符串是 UTF-16LE
         assert_eq!(
-            &info[64..],
+            &info[60..],
             "ctnet"
                 .encode_utf16()
                 .flat_map(|u| u.to_le_bytes())
@@ -535,11 +736,112 @@ mod tests {
     }
 
     #[test]
-    fn connect_nw_error_reads_tail() {
-        let mut info = vec![0u8; 12];
-        info.extend_from_slice(&le32(0x1234));
+    fn connect_nw_error_reads_fixed_offset() {
+        // MBIM_CONNECT_INFO：nw_error 固定在偏移 32（不是「最后 4 字节」）
+        let mut info = vec![0u8; 36];
+        info[32..36].copy_from_slice(&le32(0x1234));
         assert_eq!(connect_nw_error(&info), Some(0x1234));
+        // 尾部带 padding / 字符串也不会读错
+        let mut padded = info.clone();
+        padded.extend_from_slice(&[0u8; 24]);
+        assert_eq!(connect_nw_error(&padded), Some(0x1234));
+        assert_eq!(connect_nw_error(&[0u8; 35]), None);
         assert_eq!(connect_nw_error(&[]), None);
+    }
+
+    #[test]
+    fn command_frames_split_and_roundtrip() {
+        // 1000 字节 info、MaxControlTransfer=256：
+        // 首片 256-48=208，续片 256-20=236 → 208 + 236*3 + 84 = 1000
+        let info: Vec<u8> = (0..1000u32).map(|i| i as u8).collect();
+        let frames = command_frames(7, &UUID_BASIC_CONNECT, CID_IP_CONFIGURATION, CMD_QUERY, &info, 256);
+        assert_eq!(frames.len(), 5);
+        assert_eq!(u32_at(&frames[0], 12), 5); // total
+        assert_eq!(u32_at(&frames[0], 16), 0); // current
+        assert_eq!(u32_at(&frames[1], 16), 1);
+        // 首片声明整条 info 的总长度
+        assert_eq!(u32_at(&frames[0], 44), 1000);
+        assert_eq!(frames[0].len(), 256);
+        assert_eq!(frames[1].len(), 256);
+        // 拼回去必须与原始 info 一致
+        let mut joined = frames[0][COMMAND_HEADER_LEN..].to_vec();
+        for f in &frames[1..] {
+            joined.extend_from_slice(&f[20..]);
+        }
+        assert_eq!(joined, info);
+    }
+
+    #[test]
+    fn command_frames_keeps_single_frame_for_small_info() {
+        let one = command_frames(1, &UUID_BASIC_CONNECT, CID_CONNECT, CMD_QUERY, &[1, 2, 3], 4096);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0], command(1, &UUID_BASIC_CONNECT, CID_CONNECT, CMD_QUERY, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn assembler_reassembles_fragmented_command_done() {
+        let info: Vec<u8> = (0..100u8).collect();
+        // 首片：48 头 + 60 字节 info；续片：20 头 + 40 字节
+        let mut first = Vec::new();
+        first.extend_from_slice(&le32(MSG_COMMAND_DONE));
+        first.extend_from_slice(&le32(108));
+        first.extend_from_slice(&le32(9)); // transaction
+        first.extend_from_slice(&le32(2)); // total
+        first.extend_from_slice(&le32(0)); // current
+        first.extend_from_slice(&UUID_BASIC_CONNECT);
+        first.extend_from_slice(&le32(CID_IP_CONFIGURATION));
+        first.extend_from_slice(&le32(0)); // status
+        first.extend_from_slice(&le32(100)); // 整条 info 长度
+        first.extend_from_slice(&info[..60]);
+
+        let mut second = Vec::new();
+        second.extend_from_slice(&le32(MSG_COMMAND_DONE));
+        second.extend_from_slice(&le32(60));
+        second.extend_from_slice(&le32(9));
+        second.extend_from_slice(&le32(2));
+        second.extend_from_slice(&le32(1));
+        second.extend_from_slice(&info[60..]);
+
+        let mut buf = first;
+        let mut asm = Assembler::new();
+        assert!(take_assembled(&mut buf, &mut asm).is_none(), "首片还不能出结果");
+        buf.extend_from_slice(&second);
+        let msg = take_assembled(&mut buf, &mut asm).expect("两片应重组出完整应答");
+        assert_eq!(msg.transaction, 9);
+        assert_eq!(command_status(&msg.body), Some(0));
+        assert_eq!(command_info(&msg.body), info.as_slice());
+    }
+
+    #[test]
+    fn assembler_drops_out_of_order_fragment() {
+        let mut asm = Assembler::new();
+        let mut frag = |current: u32, total: u32, payload: &[u8]| {
+            let mut f = Vec::new();
+            f.extend_from_slice(&le32(MSG_COMMAND_DONE));
+            f.extend_from_slice(&le32((20 + payload.len()) as u32));
+            f.extend_from_slice(&le32(1));
+            f.extend_from_slice(&le32(total));
+            f.extend_from_slice(&le32(current));
+            f.extend_from_slice(payload);
+            f
+        };
+        // 没有首片就直接来 current=1：必须报错并复位，不能当帧解析
+        let wrong = frag(1, 2, &[0u8; 4]);
+        assert!(asm.add(&wrong).is_err());
+        // 复位后可以正常接受新的一组（单帧）
+        let payload = [0u8; 28];
+        let mut first = Vec::new();
+        first.extend_from_slice(&le32(MSG_COMMAND_DONE));
+        first.extend_from_slice(&le32((DONE_FIRST_INFO_OFFSET + payload.len()) as u32));
+        first.extend_from_slice(&le32(2));
+        first.extend_from_slice(&le32(1)); // total = 1
+        first.extend_from_slice(&le32(0)); // current = 0
+        first.extend_from_slice(&UUID_BASIC_CONNECT);
+        first.extend_from_slice(&le32(CID_CONNECT));
+        first.extend_from_slice(&le32(0)); // status
+        first.extend_from_slice(&le32(payload.len() as u32));
+        first.extend_from_slice(&payload);
+        assert!(asm.add(&first).unwrap().is_some());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{response, AppState};
@@ -17,7 +17,11 @@ pub fn handle(req: Request, state: &AppState, query: &HashMap<String, String>) -
         Ok(n) => n,
         Err(msg) => return response::fail(req, -1, &msg),
     };
-    let rows = tail_file(&state.cfg.server.log_file, lines);
+    let mut rows = tail_file(&state.cfg.server.log_file, lines);
+    // 文件为空 / 打不开 / 刚轮转：用内存环兜底（旧实现直接回空，排障时最需要日志）。
+    if rows.is_empty() {
+        rows = crate::logging::recent(lines);
+    }
     response::ok(
         req,
         serde_json::json!({

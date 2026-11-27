@@ -18,6 +18,7 @@ use crate::error::{msg, Result};
 
 use super::super::at::{error_line, extract_field, Prio};
 use super::modem::Modem;
+use crate::modem::vendor::Vendor;
 
 /// 一次 USSD 应答。
 #[derive(Debug, Clone, Serialize)]
@@ -133,8 +134,18 @@ impl Modem {
         }
         // 清掉上一次结果：否则页面会把旧应答当成这次的
         self.clear_ussd();
+        // 展锐（含百旺同族）的 CUSD 只认 **HEX 编码**的业务码：
+        // `AT+CSCS="HEX"` 的固件收到明文 `*101#` 会回 `+CME ERROR: 3`。
+        // 依据 Go `module/unisoc/command.go` 的 `USSDCode`（hex 编码）。
+        let payload = if matches!(self.vendor(), Vendor::Unisoc | Vendor::Baiwang) {
+            code.bytes()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>()
+        } else {
+            code.to_string()
+        };
         // 15 = 7bit 默认字符集；会话模式 1 = 需要应答
-        let cmd = format!("AT+CUSD=1,\"{code}\",15");
+        let cmd = format!("AT+CUSD=1,\"{payload}\",15");
         let resp = self.at_cmd_prio(Prio::Bulk, &cmd);
         if resp.trim().is_empty() {
             return Err(msg("AT 口无应答（串口未打开或模组不应答）"));

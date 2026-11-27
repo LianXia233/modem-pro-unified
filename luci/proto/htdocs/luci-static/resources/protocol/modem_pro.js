@@ -68,7 +68,7 @@ return network.registerProtocol('modem_pro', {
 
 		o = s.taboption('general', form.Value, 'ip6prefix',
 			_('IPv6 prefix to hand to the LAN'),
-			_('The prefix obtained from the modem (e.g. %s). The router will assign it to the LAN, so LAN clients get a public IPv6 address. Filled automatically by modemd; normally you should not need to touch this.').format('<code>2001:db8:xxxx:xxxx::/64</code>'));
+			_('Static IA_PD prefix (e.g. %s). Leave empty to let extendprefix follow the RA /64 automatically. Automatically filling this option is NOT implemented; setting it by hand restarts the interface and may interrupt the data call.').format('<code>2001:db8:xxxx:xxxx::/64</code>'));
 		o.datatype = 'cidr6';
 
 		o = s.taboption('advanced', form.Value, 'ip6ifaceid',
@@ -88,6 +88,24 @@ return network.registerProtocol('modem_pro', {
 		o.default = '1';
 
 		/* ================= 公共 ================= */
+
+		o = s.taboption('advanced', form.Flag, 'extendprefix',
+			_('Extend delegated /64 to LAN (RFC 7278)'),
+			_('When the modem only sends RA (no DHCPv6-PD), odhcp6c reports the RA /64 as a prefix and netifd hands it to the LAN. Enabled by default.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('advanced', form.Flag, 'mp_no_v6',
+			_('Let a sibling interface handle IPv6'),
+			_('Maintained by modemd for FM350-style dual-interface setups: this interface runs IPv4 only and modem<id>_6 owns IPv6. Changing it by hand may make IPv6 disappear.'));
+		o.default = '0';
+
+		o = s.taboption('advanced', form.DynamicList, 'reqopts',
+			_('Extra DHCP options to request'),
+			_('Numeric DHCP option codes passed to udhcpc as -O (option 121 is always requested).'));
+		o.datatype = 'uinteger';
+		o.placeholder = '6';
+		o.rmempty = true;
 
 		o = s.taboption('advanced', form.Value, 'mtu',
 			_('Override MTU'),

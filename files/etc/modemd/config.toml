@@ -54,6 +54,12 @@ auto_rescue = false
 # 空 = 不干预（沿用模组当前存储区）。
 sms_memory = "SM"
 
+# 短信访问密码（可选，空 = 不启用）。
+# 启用后读/删/发短信与屏端 WS 指令都要先 POST /api/sms/auth 换一个 1 小时有效的
+# sms_token（`POST /api/sms/lock` 可立即失效）。改密码用 /api/sms/password。
+# 运行期修改不落盘；要长期生效请改这里并重启 modemd。
+sms_password = ""
+
 
 [sim]
 # SIM 热插拔（模组带电拔卡 / 插卡 / 换卡；实现见 module/kernel/simhotswap.go）。

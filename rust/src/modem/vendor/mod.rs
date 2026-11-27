@@ -181,8 +181,11 @@ pub trait VendorSpec: Sync {
     }
 
     /// USB 网卡模式能不能写这个值。
+    /// USB 网卡模式写入策略。**默认拒绝**：只有明确声明「能写、且逐档取证过」
+    /// 的厂商才允许下发。旧默认 `Allow` 会让鼎桥/展锐/华为等收到一条它们
+    /// 不认的 `AT+QCFG="usbnet",N`（SIPC 慢总线上每条浪费 ~2s）。
     fn usbnet_write(&self, _value: u8) -> UsbnetWrite {
-        UsbnetWrite::Allow
+        UsbnetWrite::Deny("该厂商没有可写的 USB 网卡模式指令（只能查看）")
     }
 
     /// 组网模式偏好的读指令与解析分支（`("AT+…?", "分支名")`）。
@@ -429,6 +432,7 @@ mod tests {
         assert!(s.traffic_candidates().is_empty(), "未取证就不发");
         // USB 模式：读走 QCFG 方言，写只认 ECM
         assert!(s.at_presets().len() >= 5);
+        // 百旺只验证过 ECM（1）
         assert_eq!(s.usbnet_write(1), UsbnetWrite::Allow);
         for v in [0u8, 2, 3, 5] {
             assert!(
@@ -469,7 +473,9 @@ mod tests {
         let s = Vendor::Unknown.spec();
         assert!(s.at_presets().is_empty());
         assert_eq!(s.vendor_cmds(), &["AT+CSQ", "AT+CESQ", "AT+COPS?"]);
-        assert_eq!(s.usbnet_write(1), UsbnetWrite::Allow);
+        // 默认**拒绝**写 USB 模式：只有明确声明并逐档取证过的厂商才允许
+        // （旧默认 Allow 会让鼎桥/展锐收到不认的 QCFG 指令）。
+        assert!(matches!(s.usbnet_write(1), UsbnetWrite::Deny(_)));
         assert!(s.cell_scan_cmd().is_none());
     }
 

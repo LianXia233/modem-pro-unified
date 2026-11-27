@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use tiny_http::{Method, Request};
+use crate::http::{Method, Request};
 
 use crate::error::Result;
 use crate::http::{request, response, AppState};
@@ -18,7 +18,7 @@ use crate::http::{request, response, AppState};
 use super::modem_by_query;
 
 pub fn handle(mut req: Request, state: &AppState, query: &HashMap<String, String>) -> Result<()> {
-    if *req.method() == Method::Get {
+    if req.method() == Method::Get {
         return handle_get(req, state, query);
     }
     // POST：先读 body 再按字段分支（表单 / JSON 两种提交方式都认）

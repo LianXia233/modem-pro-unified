@@ -1,8 +1,8 @@
 //! HTTP 服务与接口。
 //!
 //! 拆分口径：
-//!   · `gateway`    —— 同端口网关：WebSocket 升级识别 + HTTP 透传
-//!   · `server`     —— 监听循环的对外入口
+//!   · `proto`      —— HTTP/1.1 基础类型（Request/Response/Method/Header）
+//!   · `server`     —— Tokio 监听层：keep-alive、限额、WS 升级、优雅退出
 //!   · `ws`         —— WebSocket 握手/帧编解码与推送中枢
 //!   · `push`       —— 各面板的广播（顺手记录波动，不额外发 AT）
 //!   · `loops`      —— 后台采样循环（信号/网络/流量/配额/日志）
@@ -17,11 +17,11 @@
 
 mod auth;
 pub(crate) mod cache;
-mod gateway;
 mod handlers;
 pub(crate) mod hostnic;
 mod logtail;
 mod loops;
+mod proto;
 mod push;
 mod quota;
 mod request;
@@ -29,10 +29,13 @@ mod response;
 mod router;
 pub(crate) mod schedule;
 mod server;
+pub(crate) mod smsauth;
 pub(crate) mod tasks;
 mod ws;
 
 use std::sync::{Arc, Mutex};
+
+pub use proto::{Header, Method, Request, Response, StatusCode};
 
 use crate::config::Config;
 use crate::error::Result;
@@ -87,6 +90,8 @@ pub struct AppState {
     pub(crate) cache: Arc<cache::StateCache>,
     /// 异步任务注册表：慢操作提交 → 轮询，不占 HTTP 线程与串口队列（见 http/tasks.rs）
     pub(crate) tasks: Arc<tasks::Registry>,
+    /// 可选短信锁（见 http/smsauth.rs；`[sms] sms_password` 为空时完全不生效）
+    pub(crate) smsauth: smsauth::SmsAuth,
     /// 基于 sysfs 的链路流量采样器（1 秒一拍，**独立于前端**）。
     ///
     /// 与 `modem/traffic.rs`（AT 计数器）的分工见 `runtime/ifstat.rs` 的模块注释。
@@ -183,13 +188,16 @@ fn http_seen_recent(last: i64, now: i64, within: i64) -> bool {
     last > 0 && now.saturating_sub(last) <= within.max(1)
 }
 
-/// 启动 HTTP 服务（阻塞）。`config_path` 只用来定位台账文件（与配置文件同目录）。
-pub fn serve(
+/// 启动 HTTP 服务（async；直到 `shutdown` 置位才返回）。
+///
+/// `config_path` 只用来定位台账文件（与配置文件同目录）。
+pub async fn serve(
     mgr: Arc<ModemManager>,
     cfg: Arc<Config>,
     config_path: &str,
     atport: Arc<crate::runtime::store::AtPortStore>,
     atport_bind: Arc<crate::runtime::store::AtPortBindStore>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let ubus = UbusClient::from_url(&cfg.ui.ubus_http);
     // 企业微信客户端要在 cfg 移进 AppState **之前**建（它持有配置快照）
@@ -225,6 +233,7 @@ pub fn serve(
         wechat,
         cache: Arc::new(cache::StateCache::new()),
         tasks: Arc::new(tasks::Registry::new()),
+        smsauth: smsauth::SmsAuth::new(),
         last_http_seen: std::sync::atomic::AtomicI64::new(0),
         ifstat: Arc::new(crate::runtime::ifstat::IfStat::new()),
     });
@@ -240,16 +249,24 @@ pub fn serve(
     }
     // NTP 校时（`[ntp]` 段）：先应用配置时区（后续日志/调度立刻用上），
     // 再起后台同步线程；状态变化广播成 `ntp` WS 消息（见 runtime/ntp.rs）。
-    crate::runtime::ntp::spawn(state.cfg.ntp.clone(), {
-        let state = state.clone();
-        move |s| state.ws.broadcast("ntp", None, s.to_json())
-    });
+    crate::runtime::ntp::spawn(
+        state.cfg.ntp.clone(),
+        {
+            let state = state.clone();
+            move |s| state.ws.broadcast("ntp", None, s.to_json())
+        },
+        &shutdown,
+    );
     // 定时任务循环：与配额一样不看有没有客户端在线 —— 到点动作必须执行。
     // 启动先补跑一轮，把"进程重启前几分钟内该做但还没来得及做"的槽位补上。
-    crate::runtime::scheduler::spawn_schedule(cfg_schedule_interval(&state), {
-        let state = state.clone();
-        move || schedule::tick(&state)
-    });
+    crate::runtime::scheduler::spawn_schedule(
+        cfg_schedule_interval(&state),
+        {
+            let state = state.clone();
+            move || schedule::tick(&state)
+        },
+        &shutdown,
+    );
     // 链路流量采样（sysfs，固定 1000ms，**不看前端**）。
     //
     // pick 回调每 5 秒被调一次，返回「当前活跃模组的数据网卡」：
@@ -259,28 +276,30 @@ pub fn serve(
         let stat = state.ifstat.clone();
         let mgr = state.mgr.clone();
         crate::runtime::ifstat::spawn(stat, move || {
-            // ① 优先：在跑的模组 → 按**它的 USB 设备**推网卡
-            //    （`pick_device` 会依次试 QMAP mux 口 / 强候选 / 同 USB 设备下的口，
-            //     并排除 eth0/eth1 这类板载口，最不容易认错）
-            if let Some(modem) = mgr.all().iter().find(|m| m.is_running()) {
+            // 每台在跑的模组各自推一张数据网卡（多模组不再互相覆盖）。
+            let mut out: Vec<(u32, String)> = Vec::new();
+            for modem in mgr.all().iter().filter(|m| m.is_running()) {
                 let dev = crate::netprov::provision::pick_device(modem, &[]);
                 if !dev.is_empty() {
-                    return Some(dev);
+                    out.push((modem.id, dev));
                 }
             }
-            // ② 回退：按**驱动**全局找数据口（rndis_host / qmi_wwan / cdc_mbim…）。
-            //
-            // 为什么需要这一层：模组还没登记进管理器时（服务刚起、串口正被别的
-            // 进程占着探测失败），① 拿不到东西 —— 但网卡其实早就在了。
-            // 此时仍要能统计，否则页面在启动头几十秒里流量全空。
-            crate::runtime::hostnic::detect_data_dev(&[])
-        });
+            // 回退：一台都没登记时（服务刚起、串口正被别的进程占着），按**驱动**
+            // 全局找数据口（rndis_host / qmi_wwan / cdc_mbim…），挂到 0 号槽，
+            // 保证启动头几十秒页面上流量不是全空。
+            if out.is_empty() {
+                if let Some(dev) = crate::runtime::hostnic::detect_data_dev(&[]) {
+                    out.push((0, dev));
+                }
+            }
+            out
+        }, &shutdown);
     }
 
     // 后台采样循环：信号/网络/流量/配额/日志（见 http/loops.rs 的三类判据）
-    loops::spawn_all(&state);
-    log::info!("后台循环已启动：{} 个采样线程", loops::thread_count(&state));
-    server::run(state)
+    loops::spawn_all(&state, &shutdown);
+    log::info!("后台循环已启动：{} 条 Tokio 周期任务", loops::loop_count(&state));
+    server::run(state, shutdown).await
 }
 
 /// 定时任务循环的节拍（秒；配置里 <=0 按 10 秒兜底）。

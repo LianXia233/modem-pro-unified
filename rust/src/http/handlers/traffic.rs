@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use serde::Serialize;
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{response, AppState};
@@ -65,7 +65,7 @@ pub fn handle(req: Request, state: &AppState, query: &HashMap<String, String>) -
         Some(m) => (m.id, true),
         None => (wanted, false),
     };
-    let stat = state.ifstat.view();
+    let stat = state.ifstat.view_for(modem_id);
     response::json_body(
         req,
         TrafficResp {

@@ -1,15 +1,36 @@
-//! 同端口 WebSocket 推送（`/ws`、`/display/ws`）。
+//! 同端口 WebSocket 推送（`/ws`、`/display/ws`），Tokio 原生实现。
 //!
-//! 前端把地址硬编码为 `location.host + /ws`，所以必须与 HTTP 同端口；
-//! tiny_http 不支持协议升级，故由 [`super::gateway`] 在 TCP 层识别升级请求后
-//! 交给本模块完成握手与帧编解码。
+//! ## 结构
 //!
-//! 消息统一为 `{type, modem_id?, data}`；客户端握手后发 `{action:"snapshot"}`
-//! 索取初始快照。无客户端连接时上层不应驱动 AT（见 [`WsHub::has_clients`]）。
+//! ```text
+//! HTTP 连接任务（server.rs）
+//!   └─ ws::serve(stream, leftover, head, state, loopback)
+//!        ├─ 握手：Sec-WebSocket-Accept = base64(sha1(key + GUID))
+//!        ├─ 读 task：解析客户端帧（ping/pong/close/文本指令）
+//!        ├─ 写 task：从 mpsc 取帧写回（广播 / pong / 心跳 ping）
+//!        └─ 注册进 WsHub（广播时只做 try_send，绝不阻塞业务线程）
+//! ```
+//!
+//! ## 为什么用 mpsc 而不是「广播时直接写 socket」
+//!
+//! 旧实现把 `TcpStream` 包在 `Mutex` 里，广播线程（后台采样、AT handler）会
+//! 同步 `write_all`。一台客户端 TCP 零窗口，整条采样循环就被拖住；多个死连接
+//! 还会让每次广播都累计一个写超时。现在：
+//!
+//! - 广播方只 `try_send` 一次（有界通道，满了就丢这条推送并回收客户端）；
+//! - 真正的写由每条连接自己的 task 完成，慢客户端只影响它自己；
+//! - 业务线程（包括阻塞池里的 handler）永远不会因为 WS 写而卡住。
+//!
+//! ## 语义保持不变
+//!
+//! - 消息统一为 `{type, modem_id?, data}`；
+//! - 客户端握手后可发 `{action:"snapshot"}` 索要初始快照；
+//! - 屏端（`/display/ws`）是被动只读连接，不算「有人在看」；
+//! - 占串口的指令（读/删短信、切模式、发短信）一律 `spawn_blocking`，
+//!   绝不阻塞读 task（否则心跳与推送会一起停）。
 
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -18,10 +39,15 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 
 use crate::error::{msg, Result};
 
 use super::auth;
+use super::proto::{HeadInfo, Request as HttpRequest};
 use super::{request, AppState};
 
 /// 屏端（display）固定握手 key。
@@ -29,16 +55,22 @@ pub const DISPLAY_KEY: &str = "h29k-tft-9f3c1a7b";
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME: usize = 1 << 20;
-/// 单帧写超时：客户端 TCP 零窗口时不能让广播线程永远卡住（C-1）。
-const WRITE_TIMEOUT: Duration = Duration::from_secs(3);
-/// 半开连接回收：空闲这么久就发一次服务端 ping（C-5）。
+/// 每条连接的发送队列深度：满了就丢弃该客户端（慢客户端不能拖累广播方）。
+const OUT_QUEUE: usize = 64;
+/// 半开连接回收：空闲这么久就发一次服务端 ping。
 const IDLE_PING: Duration = Duration::from_secs(30);
 /// 连续这么多次 ping 都没有任何上行数据，判对端已死。
 const IDLE_MISSES: u32 = 4;
-/// 单帧读超时：帧读到一半对端不发完，不能永远占线程。
-const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 一个已建立的 WebSocket 连接（对外只暴露写能力）。
+/// 发往某条连接的一帧。
+#[derive(Debug)]
+enum WsOut {
+    Text(String),
+    Pong(Vec<u8>),
+    Ping,
+}
+
+/// 一个已建立的 WebSocket 连接（对外只暴露「投递」能力）。
 pub struct WsClient {
     pub id: u64,
     /// 屏端（`/display/ws`）：被动连接，只读缓存，不算「有人在看」。
@@ -46,29 +78,15 @@ pub struct WsClient {
     /// 那块屏 7x24 在线，不能因为它就让模组每秒被问一遍 —— 周期推送循环
     /// 据此跳过（见 [`WsHub::active_count`]）。
     pub display: bool,
-    stream: Mutex<TcpStream>,
+    tx: mpsc::Sender<WsOut>,
 }
 
 impl WsClient {
     /// 发送一帧文本。
     pub fn send_text(&self, text: &str) -> Result<()> {
-        self.send_control(0x1, text.as_bytes())
-    }
-
-    /// 发送按 opcode 指定的帧（文本 / ping / pong）。
-    ///
-    /// **所有**写都必须经过这里：控制帧（pong）若绕过这把锁直接写原始 fd，
-    /// 会和广播的帧字节交错，WS 流当场损坏（C-2）。
-    pub fn send_control(&self, opcode: u8, payload: &[u8]) -> Result<()> {
-        let mut stream = self.stream.lock().unwrap_or_else(|e| e.into_inner());
-        write_frame(&mut *stream, opcode, payload)
-    }
-
-    /// 主动断开底层 socket（广播写失败 / 判死时用，让读循环尽快退出）。
-    fn shutdown(&self) {
-        if let Ok(s) = self.stream.lock() {
-            let _ = s.shutdown(Shutdown::Both);
-        }
+        self.tx
+            .try_send(WsOut::Text(text.to_string()))
+            .map_err(|e| msg(format!("WebSocket 发送队列不可用: {e}")))
     }
 
     /// 发送一条标准事件 `{type, modem_id?, data}`。
@@ -78,6 +96,14 @@ impl WsClient {
             obj["modem_id"] = json!(id);
         }
         self.send_text(&obj.to_string())
+    }
+
+    fn ping(&self) {
+        let _ = self.tx.try_send(WsOut::Ping);
+    }
+
+    fn pong(&self, payload: &[u8]) {
+        let _ = self.tx.try_send(WsOut::Pong(payload.to_vec()));
     }
 }
 
@@ -109,34 +135,43 @@ impl WsHub {
         self.lock().iter().filter(|c| !c.display).count()
     }
 
-    /// 广播一条事件；写失败的连接**立刻回收**（C-1：否则死连接会一直留在
-    /// 列表里，每次广播都卡一个写超时，采样循环整体变慢）。
+    /// 广播一条事件；发送队列满/已关闭的连接**立刻回收**。
+    ///
+    /// 这个方法可能从阻塞池线程调用（handler/后台采样），因此只做
+    /// `try_send`（同步、非阻塞），不 `.await`。
     pub fn broadcast(&self, msg_type: &str, modem_id: Option<u32>, data: Value) {
+        let mut obj = json!({ "type": msg_type, "data": data });
+        if let Some(id) = modem_id {
+            obj["modem_id"] = json!(id);
+        }
+        let text = obj.to_string();
+
         let clients: Vec<Arc<WsClient>> = self.lock().clone();
+        let mut dead = Vec::new();
         for client in clients {
-            if let Err(e) = client.send_event(msg_type, modem_id, data.clone()) {
-                log::warn!(
-                    "推送失败（客户端 {}），回收连接: {e}",
-                    client.id
-                );
-                client.shutdown();
-                self.unregister(client.id);
+            if client.tx.try_send(WsOut::Text(text.clone())).is_err() {
+                dead.push(client.id);
             }
+        }
+        if !dead.is_empty() {
+            let mut guard = self.lock();
+            guard.retain(|c| {
+                if dead.contains(&c.id) {
+                    log::warn!("WebSocket 客户端 {} 发送失败/队列已满，回收连接", c.id);
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
 
-    fn register(&self, stream: TcpStream, display: bool) -> Arc<WsClient> {
+    fn register(&self, display: bool) -> (Arc<WsClient>, mpsc::Receiver<WsOut>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        // 写超时设在 socket 上，try_clone 出来的 fd 共享同一份 SO_SNDTIMEO，
-        // 所以广播与读循环两个 fd 都受保护。
-        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        let client = Arc::new(WsClient {
-            id,
-            display,
-            stream: Mutex::new(stream),
-        });
+        let (tx, rx) = mpsc::channel(OUT_QUEUE);
+        let client = Arc::new(WsClient { id, display, tx });
         self.lock().push(client.clone());
-        client
+        (client, rx)
     }
 
     fn unregister(&self, id: u64) {
@@ -154,24 +189,29 @@ impl Default for WsHub {
     }
 }
 
-/// 完成握手并进入读循环（阻塞，直到连接关闭）。
-pub fn serve(stream: TcpStream, head: &[u8], state: Arc<AppState>, loopback: bool) -> Result<()> {
-    let text = String::from_utf8_lossy(head);
-    let (target, headers) = parse_head(&text);
+/// 完成握手并进入读/写循环（直到连接关闭）。
+pub async fn serve(
+    stream: TcpStream,
+    leftover: Vec<u8>,
+    head: HeadInfo,
+    state: Arc<AppState>,
+    loopback: bool,
+) -> Result<()> {
+    let target = head.target.clone();
     let path = request::path_of(&target);
     let query = request::parse_query(&target);
+    let display = path == "/display/ws";
 
-    if path == "/display/ws" {
+    if display {
         if query.get("key").map(String::as_str) != Some(DISPLAY_KEY) {
-            return deny(stream);
+            return deny(stream).await;
         }
-    } else if !authorized(&state, &headers, &query, loopback) {
-        return deny(stream);
+    } else if !authorized(&state, &head, &query, loopback) {
+        return deny(stream).await;
     }
 
-    let key = match header(&headers, "sec-websocket-key") {
-        Some(k) => k,
-        None => return deny(stream),
+    let Some(key) = head.header("sec-websocket-key").map(str::to_string) else {
+        return deny(stream).await;
     };
 
     let mut stream = stream;
@@ -183,64 +223,75 @@ pub fn serve(stream: TcpStream, head: &[u8], state: Arc<AppState>, loopback: boo
          Sec-WebSocket-Accept: {}\r\n\r\n",
         accept_key(&key)
     );
-    stream.write_all(response.as_bytes())?;
+    stream.write_all(response.as_bytes()).await?;
 
-    let client = state
-        .ws
-        .register(stream.try_clone()?, path == "/display/ws");
-    log::info!("WebSocket 已连接: {} (id={})", path, client.id);
+    let (client, rx) = state.ws.register(display);
+    log::info!("WebSocket 已连接: {path} (id={})", client.id);
 
-    let result = pump(&mut stream, &client, &state);
+    let (reader, writer) = stream.into_split();
+    let writer_task = spawn_writer(writer, rx);
+    let result = pump(reader, leftover, &client, &state).await;
+
     state.ws.unregister(client.id);
+    writer_task.abort();
     log::info!("WebSocket 已断开: id={}", client.id);
     result
 }
 
-fn pump(stream: &mut TcpStream, client: &Arc<WsClient>, state: &Arc<AppState>) -> Result<()> {
-    let mut idle = 0u32;
-    loop {
-        if client.display {
-            // 屏端是被动只读连接（自定义客户端，未必回 pong），不做 ping 探活；
-            // 它不参与 viewer_active，半开也不会影响采样节奏（C-5）。
-            stream.set_read_timeout(None)?;
-        } else {
-            // 先用 peek 等数据：空闲就发服务端 ping，连续多次没有任何上行
-            // 数据（连 pong 都不回）判死。peek 不消费字节，超时不会导致
-            // 帧读到一半状态错乱。
-            stream.set_read_timeout(Some(IDLE_PING))?;
-            let mut probe = [0u8; 1];
-            match stream.peek(&mut probe) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                    idle += 1;
-                    if idle >= IDLE_MISSES {
-                        log::info!("WebSocket 空闲超时，回收连接 id={}", client.id);
-                        return Ok(());
-                    }
-                    if let Err(e) = client.send_control(0x9, b"") {
-                        log::debug!("发送 ping 失败（客户端 {}）: {e}", client.id);
-                        return Ok(());
-                    }
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(msg(format!("WebSocket 探活失败: {e}"))),
+/// 写 task：串行化该连接的所有出站帧。
+fn spawn_writer(mut writer: OwnedWriteHalf, mut rx: mpsc::Receiver<WsOut>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(out) = rx.recv().await {
+            let sent = match &out {
+                WsOut::Text(text) => write_frame(&mut writer, 0x1, text.as_bytes()).await,
+                WsOut::Pong(payload) => write_frame(&mut writer, 0xA, payload).await,
+                WsOut::Ping => write_frame(&mut writer, 0x9, b"").await,
+            };
+            if sent.is_err() {
+                break;
             }
-            idle = 0;
-            // 有数据：整帧读取给一个有限超时，半截帧卡住不占线程
-            stream.set_read_timeout(Some(FRAME_TIMEOUT))?;
         }
-        match read_frame(stream)? {
-            None => return Ok(()),
-            Some((0x8, _)) => return Ok(()),
-            // pong 必须走同一把写锁（C-2），否则会与广播帧字节交错
-            Some((0x9, payload)) => client.send_control(0xA, &payload)?,
-            Some((0x1, payload)) => {
-                let text = String::from_utf8_lossy(&payload);
-                handle_text(client, state, text.trim());
+        let _ = writer.shutdown().await;
+    })
+}
+
+/// 读循环：解析客户端帧、处理指令、维护心跳。
+async fn pump(
+    mut reader: OwnedReadHalf,
+    mut buf: Vec<u8>,
+    client: &Arc<WsClient>,
+    state: &Arc<AppState>,
+) -> Result<()> {
+    let mut idle = 0u32;
+    let mut ping = tokio::time::interval(IDLE_PING);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // interval 的第一拍是立即触发的，先消费掉，避免刚连上就计一次「无上行」。
+    ping.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = ping.tick(), if !client.display => {
+                idle += 1;
+                if idle >= IDLE_MISSES {
+                    log::info!("WebSocket 空闲超时，回收连接 id={}", client.id);
+                    return Ok(());
+                }
+                client.ping();
             }
-            Some(_) => {}
+            frame = read_frame(&mut reader, &mut buf) => {
+                // 任何完整帧（含 pong）都算「对端还活着」
+                idle = 0;
+                match frame? {
+                    None => return Ok(()),
+                    Some((0x8, _)) => return Ok(()),
+                    Some((0x9, payload)) => client.pong(&payload),
+                    Some((0x1, payload)) => {
+                        let text = String::from_utf8_lossy(&payload);
+                        handle_text(client, state, text.trim());
+                    }
+                    Some(_) => {}
+                }
+            }
         }
     }
 }
@@ -256,8 +307,12 @@ fn handle_text(client: &Arc<WsClient>, state: &Arc<AppState>, text: &str) {
             let _ = client.send_text("{\"type\":\"pong\"}");
         }
         // ⚠️ 下面几个都要占串口（发短信要等提示符、切模式要等回读），
-        //    一律丢到独立线程：WS 读循环卡住会让这一路的心跳与推送全停。
+        //    一律丢到阻塞池：WS 读 task 卡住会让这一路的心跳与推送全停。
         "sms_read" => {
+            if crate::http::smsauth::deny_token(state, &cmd.token) {
+                log::warn!("屏端读短信被短信锁拒绝（缺少/错误 sms_token）");
+                return;
+            }
             let Some(idx) = parse_index(&cmd.index) else {
                 return;
             };
@@ -271,6 +326,10 @@ fn handle_text(client: &Arc<WsClient>, state: &Arc<AppState>, text: &str) {
             });
         }
         "sms_delete" => {
+            if crate::http::smsauth::deny_token(state, &cmd.token) {
+                log::warn!("屏端删短信被短信锁拒绝（缺少/错误 sms_token）");
+                return;
+            }
             let Some(idx) = parse_index(&cmd.index) else {
                 return;
             };
@@ -302,6 +361,10 @@ fn handle_text(client: &Arc<WsClient>, state: &Arc<AppState>, text: &str) {
             });
         }
         "sms_send" => {
+            if crate::http::smsauth::deny_token(state, &cmd.token) {
+                log::warn!("屏端发短信被短信锁拒绝（缺少/错误 sms_token）");
+                return;
+            }
             let number = cmd.number.trim().to_string();
             let text = cmd.text.clone();
             with_modem_async(state, cmd.modem_id, "sms_send", move |modem, state| {
@@ -321,10 +384,6 @@ fn handle_text(client: &Arc<WsClient>, state: &Arc<AppState>, text: &str) {
 }
 
 /// 客户端 → 服务端的指令（快照 / 短信已读 / 删短信 / 组网模式 / 发短信 / 网络状态）。
-///
-/// 前端不需要用 WS 触发读取（手动刷新走 HTTP，完成后由推送同步），这里只留
-/// **轻量指令**：它们要么改状态（标已读/删除），要么屏端自己要数据（`mode_get`
-/// / `net_get`），要么必须异步（发短信 / 切模式）。
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct WsCommand {
@@ -337,6 +396,8 @@ struct WsCommand {
     /// sms_send 的目标号码与正文
     number: String,
     text: String,
+    /// 短信锁 token（启用 `[sms] sms_password` 时短信指令必须携带）
+    token: String,
 }
 
 /// 取指令的目标模组（不存在就静默忽略：屏端可能还在连老 id）。
@@ -345,8 +406,8 @@ fn modem_of(state: &AppState, id: u32) -> Option<Arc<crate::modem::model::Modem>
 }
 
 /// 同时在跑的 WS 占串口指令上限：屏端连点 / 多客户端重复下发时，
-/// 不能无限起线程再一起排 AT 队（D-C-8）。
-const MAX_CMD_THREADS: usize = 8;
+/// 不能无限起任务再一起排 AT 队（D-C-8）。
+const MAX_CMD_TASKS: usize = 8;
 
 fn cmd_inflight() -> &'static Mutex<HashSet<(u32, &'static str)>> {
     static SET: OnceLock<Mutex<HashSet<(u32, &'static str)>>> = OnceLock::new();
@@ -358,7 +419,7 @@ fn cmd_running() -> &'static AtomicUsize {
     &N
 }
 
-/// 指令配额守卫：线程结束（含 panic）才归还「在途」标记与计数。
+/// 指令配额守卫：任务结束（含 panic）才归还「在途」标记与计数。
 struct CmdSlot {
     key: (u32, &'static str),
 }
@@ -372,21 +433,14 @@ impl Drop for CmdSlot {
     }
 }
 
-/// WS 指令的公共骨架：取模组 → 去重 → 起独立线程干活。
+/// WS 指令的公共骨架：取模组 → 去重 → 丢进阻塞池干活。
 ///
 /// 六个占串口的指令（sms_read / sms_delete / mode_get / mode_set / sms_send /
 /// net_get）都是这个形状。抽出来是为了让「取不到模组就静默返回」与
-/// 「必须离开 WS 读循环」这两条口径各自只有一处 —— 分叉一次，
-/// 某个指令就会在 WS 线程里同步占串口，把这一路的心跳与推送全卡住。
-///
-/// 同一 `(模组, 动作)` 只允许一个在途（屏端连点十次「读短信」没有意义），
-/// 总在途数也封顶 [`MAX_CMD_THREADS`]。
-fn with_modem_async<F>(
-    state: &Arc<AppState>,
-    id: u32,
-    action: &'static str,
-    f: F,
-) where
+/// 「必须离开 WS 读 task」这两条口径各自只有一处 —— 分叉一次，
+/// 某个指令就会在读 task 里同步占串口，把这一路的心跳与推送全卡住。
+fn with_modem_async<F>(state: &Arc<AppState>, id: u32, action: &'static str, f: F)
+where
     F: FnOnce(Arc<crate::modem::model::Modem>, Arc<AppState>) + Send + 'static,
 {
     let Some(modem) = modem_of(state, id) else {
@@ -402,26 +456,20 @@ fn with_modem_async<F>(
             return;
         }
     }
-    if cmd_running().fetch_add(1, Ordering::SeqCst) >= MAX_CMD_THREADS {
+    if cmd_running().fetch_add(1, Ordering::SeqCst) >= MAX_CMD_TASKS {
         cmd_running().fetch_sub(1, Ordering::SeqCst);
         if let Ok(mut set) = cmd_inflight().lock() {
             set.remove(&key);
         }
-        log::warn!("WS 指令并发已达 {MAX_CMD_THREADS}，丢弃 {action}（模组 {id}）");
+        log::warn!("WS 指令并发已达 {MAX_CMD_TASKS}，丢弃 {action}（模组 {id}）");
         return;
     }
     let slot = CmdSlot { key };
     let state = state.clone();
-    let spawned = std::thread::Builder::new()
-        .name(format!("ws-{action}"))
-        .spawn(move || {
-            let _slot = slot;
-            f(modem, state);
-        });
-    if let Err(e) = spawned {
-        // 闭包（连同 slot）已被丢弃 ⇒ 配额已归还，只记日志
-        log::warn!("WS 指令线程启动失败（{action}）: {e}");
-    }
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        f(modem, state);
+    });
 }
 
 /// 屏端给的短信存储位置（只认非负整数；空 / 带空格等都当无效）。
@@ -451,11 +499,11 @@ fn snapshot(client: &Arc<WsClient>, state: &Arc<AppState>) {
 ///
 /// 与 HTTP 侧 [`super::auth::is_authorized`] 的差异只有两点，均有意的：
 /// 没有放行名单（升级连接本身不承载业务路径，放行名单按路径分流在这里无意义）；
-/// 本机判定用 TCP 对端地址（WS 不经 `gateway::proxy` 转发，`remote_addr` 是真的）。
+/// 本机判定用 TCP 对端地址（真实连接，不经任何代理）。
 /// 会话校验本身共用 [`super::auth::session_valid`]，防止两边漂移。
 fn authorized(
     state: &AppState,
-    headers: &HashMap<String, String>,
+    head: &HeadInfo,
     query: &HashMap<String, String>,
     loopback: bool,
 ) -> bool {
@@ -465,16 +513,18 @@ fn authorized(
     if loopback {
         return true;
     }
-    let sid = cookie(headers, auth::SESSION_COOKIE).or_else(|| query.get("luci_sid").cloned());
+    let sid = cookie(head, auth::SESSION_COOKIE).or_else(|| query.get("luci_sid").cloned());
     match sid {
         None => false,
         Some(sid) => auth::session_valid(state, &sid, "本次 WebSocket 连接"),
     }
 }
 
-fn deny(mut stream: TcpStream) -> Result<()> {
+async fn deny(mut stream: TcpStream) -> Result<()> {
     let _ = stream
-        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await;
+    let _ = stream.shutdown().await;
     Ok(())
 }
 
@@ -487,34 +537,36 @@ fn accept_key(key: &str) -> String {
 }
 
 /// 读一帧；返回 `Ok(None)` 表示对端正常关闭。
-fn read_frame(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>> {
-    let mut head = [0u8; 2];
-    match stream.read_exact(&mut head) {
-        Ok(()) => {}
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-            ) =>
-        {
-            return Ok(None)
-        }
+///
+/// `buf` 是该连接的读缓冲（含握手时多读到的字节），跨调用保留 ——
+/// 因此 `select!` 取消读 future 不会丢数据（只在完整帧读完后才 `drain`）。
+async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> Result<Option<(u8, Vec<u8>)>> {
+    let head = match read_n(reader, buf, 2).await {
+        Ok(h) => h,
+        Err(e) if is_eof(&e) => return Ok(None),
         Err(e) => return Err(msg(format!("读取 WebSocket 帧失败: {e}"))),
-    }
+    };
 
     let opcode = head[0] & 0x0f;
     let masked = head[1] & 0x80 != 0;
     let mut len = (head[1] & 0x7f) as usize;
     match len {
         126 => {
-            let mut ext = [0u8; 2];
-            stream.read_exact(&mut ext)?;
-            len = u16::from_be_bytes(ext) as usize;
+            let ext = read_n(reader, buf, 2)
+                .await
+                .map_err(|e| msg(format!("读取 WebSocket 扩展长度失败: {e}")))?;
+            len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
         }
         127 => {
-            let mut ext = [0u8; 8];
-            stream.read_exact(&mut ext)?;
-            len = u64::from_be_bytes(ext) as usize;
+            let ext = read_n(reader, buf, 8)
+                .await
+                .map_err(|e| msg(format!("读取 WebSocket 扩展长度失败: {e}")))?;
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(&ext);
+            len = u64::from_be_bytes(raw) as usize;
         }
         _ => {}
     }
@@ -522,15 +574,24 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>> {
         return Err(msg("WebSocket 帧超出上限"));
     }
 
-    let mut mask = [0u8; 4];
-    if masked {
-        stream.read_exact(&mut mask)?;
-    }
-    let mut payload = vec![0u8; len];
-    if len > 0 {
-        stream.read_exact(&mut payload)?;
-    }
-    if masked {
+    let mask = if masked {
+        Some(
+            read_n(reader, buf, 4)
+                .await
+                .map_err(|e| msg(format!("读取 WebSocket mask 失败: {e}")))?,
+        )
+    } else {
+        None
+    };
+
+    let mut payload = if len == 0 {
+        Vec::new()
+    } else {
+        read_n(reader, buf, len)
+            .await
+            .map_err(|e| msg(format!("读取 WebSocket 载荷失败: {e}")))?
+    };
+    if let Some(mask) = mask {
         for (i, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[i & 3];
         }
@@ -538,7 +599,37 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((opcode, payload)))
 }
 
-fn write_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> Result<()> {
+async fn read_n<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    n: usize,
+) -> io::Result<Vec<u8>> {
+    while buf.len() < n {
+        let mut tmp = [0u8; 4096];
+        let k = reader.read(&mut tmp).await?;
+        if k == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "WebSocket 连接提前关闭",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..k]);
+    }
+    Ok(buf.drain(..n).collect())
+}
+
+fn is_eof(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    )
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> io::Result<()> {
     let mut header = Vec::with_capacity(10);
     header.push(0x80 | (opcode & 0x0f));
     let len = payload.len();
@@ -551,59 +642,44 @@ fn write_frame<W: Write>(writer: &mut W, opcode: u8, payload: &[u8]) -> Result<(
         header.push(127);
         header.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    writer.write_all(&header)?;
-    writer.write_all(payload)?;
-    writer.flush()?;
+    writer.write_all(&header).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await?;
     Ok(())
 }
 
-/// 拆出请求行目标与（小写化的）头部表。
-fn parse_head(head: &str) -> (String, HashMap<String, String>) {
-    let mut lines = head.split("\r\n");
-    let target = lines
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .to_string();
-    let mut headers = HashMap::new();
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    (target, headers)
-}
-
-fn header(headers: &HashMap<String, String>, name: &str) -> Option<String> {
-    headers.get(name).cloned()
-}
-
 /// 从头部表里取 Cookie。
-fn cookie(headers: &HashMap<String, String>, name: &str) -> Option<String> {
+fn cookie(head: &HeadInfo, name: &str) -> Option<String> {
     let needle = format!("{name}=");
-    let raw = headers.get("cookie")?;
-    for part in raw.split(';') {
-        let part = part.trim();
-        if let Some(v) = part.strip_prefix(&needle) {
-            if !v.is_empty() {
-                return Some(v.to_string());
+    for raw in head
+        .headers
+        .iter()
+        .filter(|h| h.is("cookie"))
+        .map(|h| h.value.as_str())
+    {
+        for part in raw.split(';') {
+            let part = part.trim();
+            if let Some(v) = part.strip_prefix(&needle) {
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
             }
         }
     }
     None
 }
 
+/// 供测试/其他模块构造请求（`auth` 的 HTTP 与 WS 共用同一套 Cookie 解析语义）。
+#[allow(dead_code)]
+fn _assert_same_cookie_api(req: &HttpRequest) {
+    // 仅用于编译期确认类型仍然可用；不参与运行。
+    let _ = req.url();
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{accept_key, parse_index, WsCommand, WsHub};
+    use super::*;
     use serde_json::json;
-    use std::io::Read;
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::Arc;
-    use std::time::Duration;
 
     #[test]
     fn rfc6455_accept_key() {
@@ -613,56 +689,54 @@ mod tests {
         );
     }
 
-    /// 建一对互联的 TCP，服务端那侧注册成客户端（返回客户端侧供测试读）。
-    fn pair(hub: &WsHub) -> TcpStream {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = TcpStream::connect(addr).unwrap();
-        let server = listener.accept().unwrap().0;
-        let _: Arc<super::WsClient> = hub.register(server, false);
-        client
-    }
-
-    /// 从客户端侧读一帧；超时/没数据都算「没收到」。
-    fn read_some(c: &mut TcpStream) -> Option<String> {
-        c.set_read_timeout(Some(Duration::from_millis(400)))
-            .unwrap();
-        let mut buf = [0u8; 1024];
-        match c.read(&mut buf) {
-            Ok(n) if n > 0 => Some(String::from_utf8_lossy(&buf[..n]).to_string()),
-            _ => None,
-        }
-    }
-
     #[test]
     fn broadcast_reaches_everyone() {
-        // 短信密码取消后，短信正文与角标一样走普通广播
         let hub = WsHub::new();
-        let mut a = pair(&hub);
-        let mut b = pair(&hub);
-
+        let (a, mut ra) = hub.register(false);
+        let (b, mut rb) = hub.register(false);
         hub.broadcast("smscount", Some(0), json!({"total": 3, "unread": 1}));
 
-        for (c, tag) in [(&mut a, "连接 A"), (&mut b, "连接 B")] {
-            let got = read_some(c).unwrap_or_else(|| panic!("{tag} 也该收到 smscount"));
-            assert!(
-                got.contains("\"type\":\"smscount\""),
-                "{tag} 帧内容不对: {got}"
-            );
-            assert!(got.contains("\"unread\":1"), "{tag} 帧里没有角标: {got}");
+        for (client, rx, tag) in [(&a, &mut ra, "连接 A"), (&b, &mut rb, "连接 B")] {
+            let out = rx.try_recv().unwrap_or_else(|_| panic!("{tag} 该收到推送"));
+            match out {
+                WsOut::Text(text) => {
+                    assert!(text.contains("\"type\":\"smscount\""), "{tag}: {text}");
+                    assert!(text.contains("\"unread\":1"), "{tag}: {text}");
+                }
+                other => panic!("{tag} 收到非文本帧: {other:?}"),
+            }
+            assert!(!client.display);
         }
+        assert_eq!(hub.client_count(), 2);
+        assert_eq!(hub.active_count(), 2);
     }
 
     #[test]
     fn broken_client_is_dropped_not_fatal() {
-        // 写失败的连接不能带崩广播（对端已关时 send 会报错，循环要继续）
         let hub = WsHub::new();
-        let dead = pair(&hub);
-        drop(dead); // 对端直接关掉
-        let mut alive = pair(&hub);
+        let (dead, dead_rx) = hub.register(false);
+        drop(dead_rx); // 写 task 已退出
+        let (_alive, mut alive_rx) = hub.register(false);
+
         hub.broadcast("sms", None, json!([{"index": 1}]));
-        let got = read_some(&mut alive).expect("活着的连接该照常收到");
-        assert!(got.contains("\"type\":\"sms\""));
+
+        // 死连接被回收
+        assert_eq!(hub.client_count(), 1);
+        assert!(!hub.lock().iter().any(|c| c.id == dead.id));
+        // 活着的照常收到
+        match alive_rx.try_recv().expect("活着的连接该照常收到") {
+            WsOut::Text(text) => assert!(text.contains("\"type\":\"sms\"")),
+            other => panic!("非文本帧: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn display_clients_are_not_active_viewers() {
+        let hub = WsHub::new();
+        let (_d, _drx) = hub.register(true);
+        let (_a, _arx) = hub.register(false);
+        assert_eq!(hub.client_count(), 2);
+        assert_eq!(hub.active_count(), 1);
     }
 
     #[test]
@@ -703,5 +777,53 @@ mod tests {
         assert_eq!(parse_index("abc"), None);
         assert_eq!(parse_index("-1"), None);
         assert_eq!(parse_index("3 4"), None);
+    }
+
+    #[tokio::test]
+    async fn frame_codec_roundtrip() {
+        // 客户端 → 服务端：带 mask 的文本帧
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut client = client;
+        let payload = b"{\"action\":\"snapshot\"}";
+        let mut frame = vec![0x81, 0x80 | payload.len() as u8];
+        let mask = [1u8, 2, 3, 4];
+        frame.extend_from_slice(&mask);
+        frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i & 3]));
+        client.write_all(&frame).await.unwrap();
+
+        let mut buf = Vec::new();
+        let (opcode, got) = read_frame(&mut server, &mut buf).await.unwrap().unwrap();
+        assert_eq!(opcode, 0x1);
+        assert_eq!(got, payload);
+
+        // 服务端 → 客户端：不带 mask
+        let mut out = Vec::new();
+        let (mut sink, mut source) = tokio::io::duplex(1024);
+        write_frame(&mut sink, 0x1, b"hi").await.unwrap();
+        drop(sink);
+        source.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"\x81\x02hi");
+    }
+
+    #[tokio::test]
+    async fn frame_codec_handles_leftover_bytes() {
+        // 握手时多读到的字节（leftover）必须先被消费，不能丢
+        let mut buf = b"\x81\x02hi".to_vec();
+        let (mut empty, _keep) = tokio::io::duplex(16);
+        let (opcode, payload) = read_frame(&mut empty, &mut buf).await.unwrap().unwrap();
+        assert_eq!(opcode, 0x1);
+        assert_eq!(payload, b"hi");
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_is_rejected() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        // 127 扩展长度 = MAX_FRAME+1
+        let mut frame = vec![0x81, 127];
+        frame.extend_from_slice(&((MAX_FRAME as u64) + 1).to_be_bytes());
+        client.write_all(&frame).await.unwrap();
+        let mut buf = Vec::new();
+        assert!(read_frame(&mut server, &mut buf).await.is_err());
     }
 }

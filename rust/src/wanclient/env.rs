@@ -19,6 +19,12 @@ pub struct Params {
     pub oopts: Vec<String>,
     /// `mp_no_v6=1`：本接口只跑 udhcpc，IPv6 由独立的兄弟接口负责。
     pub no_v6: bool,
+    /// IA_PD 意图：空 = 未指定（按 auto 处理）/ `"no"` = 明确不请求前缀。
+    ///
+    /// 由 proto handler 从 `reqprefix` 显式导出（`MP_PD=no`）。没有它时
+    /// Rust 只能靠「oopts 里有没有 -P」猜，猜不到就补 `-P0`，导致
+    /// `reqprefix=no`（LuCI 的 disabled）被静默改回「请求 PD」。
+    pub pd: String,
     /// proto handler 判定「需要把 accept_ra 置 2」。
     pub fix_accept_ra: bool,
 }
@@ -55,6 +61,7 @@ impl Params {
             uopts: split_opts(get("MP_UOPTS").unwrap_or_default().as_str()),
             oopts: split_opts(get("MP_OOPTS").unwrap_or_default().as_str()),
             no_v6: get("MP_NO_V6").as_deref() == Some("1"),
+            pd: get("MP_PD").unwrap_or_default().trim().to_ascii_lowercase(),
             fix_accept_ra: get("MP_FIX_ACCEPT_RA").as_deref() == Some("1"),
         })
     }

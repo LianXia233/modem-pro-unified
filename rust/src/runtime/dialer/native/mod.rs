@@ -202,7 +202,19 @@ fn find_cdc_wdm(iface: &str) -> Option<String> {
                     .map(|e| e.file_name().to_string_lossy().to_string())
                     .filter(|n| n.starts_with("cdc-wdm"))
                     .collect();
-                names.sort();
+                // 按**数字**排序：字典序会把 `cdc-wdm10` 排在 `cdc-wdm2` 前面，
+                // 多 PDN / 同时暴露 QMI+MBIM 控制口时容易挑错。
+                names.sort_by_key(|n| {
+                    n.trim_start_matches("cdc-wdm")
+                        .parse::<u32>()
+                        .unwrap_or(u32::MAX)
+                });
+                names.dedup();
+                if names.len() > 1 {
+                    log::warn!(
+                        "模组 {base} 有多个 cdc-wdm 控制口 {names:?}，按编号取最小；                         若拨号失败请检查是否把 MBIM 帧发到了 QMI 口"
+                    );
+                }
                 if let Some(n) = names.into_iter().next() {
                     return Some(format!("/dev/{n}"));
                 }
@@ -392,7 +404,8 @@ fn find_wwan_mhi(iface: &str, want: WwanProto) -> Option<String> {
 pub fn parent_iface(iface: &str) -> String {
     // 只认 QMAP 的 `<父口>_<mux>`（后缀必须是数字）；`rmnet_data0` 这类名字
     // 里的下划线不是 mux 分隔符，不能切。
-    match iface.rsplit_once('_') {
+    // 移远/广和通用 `_N`；Fibocom qmi_wwan_f 的 mux 是 `wwan0.N`，两种都要认。
+    match iface.rsplit_once(['_', '.']) {
         Some((p, n)) if !p.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
             p.to_string()
         }
@@ -535,7 +548,8 @@ fn parse_link(kind: &str) -> Option<DataLink> {
 
 /// 从数据网卡名反推 PDN（`wwan0_1` → 1）；`rmnet_data0` 这类不算。
 fn pdn_from_iface(iface: &str) -> Option<i64> {
-    let tail = iface.rsplit('_').next()?;
+    // `_N`（qmi_wwan_q/f）与 `.N`（Fibocom `wwan0.1`）都认。
+    let tail = iface.rsplit(['_', '.']).next()?;
     let n: i64 = tail.parse().ok()?;
     (n > 0).then_some(n)
 }

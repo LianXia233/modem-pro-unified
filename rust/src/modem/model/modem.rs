@@ -68,6 +68,14 @@ pub struct Modem {
     at_port_manual: AtomicBool,
     /// 惰性打开的 AT 口（首次查询时打开）
     pub(super) at: Mutex<Option<AtPort>>,
+    /// 「AT 口当前是否可用」的**原子快照**。
+    ///
+    /// 为什么不能用 `at.lock().is_some()` 当探活：`at` 是串口互斥锁，一条
+    /// `AT+COPS=?`（扫网，最长数分钟）持有它时，所有调用方都会卡在锁上 ——
+    /// 而 8 条后台循环每拍第一件事就是 `is_running()`，等于「一台模组扫网，
+    /// 全系统停摆」。这个原子量只反映「口打开成功过且没有作废」，读写都是
+    /// 纳秒级，绝不会阻塞。
+    pub(super) at_open: AtomicBool,
     /// 打开失败的冷却闸（见 `at/cooldown.rs`）。
     ///
     /// 串口打不开往往持续几十秒（模组重启、USB 重新枚举），而 6~8 个后台
@@ -89,6 +97,12 @@ pub struct Modem {
     pub(super) lock_status_slot: Mutex<Option<LockStatus>>,
     /// 最近一次读到的短信与未读统计（见 model/sms.rs）
     sms: Mutex<Option<SmsCache>>,
+    /// 跨读取的长短信暂存（见 `sms::PartialStore`）：网络分批投递时，
+    /// 后续分片到达前不把半截短信当成独立条目。
+    sms_partials: Mutex<sms::PartialStore>,
+    /// 这张卡/这个固件读不了 EF_MSISDN（`AT+CRSM` 文件级不可用）：
+    /// 记住后不再每轮重复发 APDU（依据 Go `ownNumCRSMOff`）。
+    pub(super) own_num_crsm_off: AtomicBool,
     /// PDP / 选网参数的 TTL 缓存（15 秒，见 model/params.rs）。
     ///
     /// 进一次设置页要问三条命令，而 APN 只有被人改时才变 —— 冷门查询
@@ -228,6 +242,7 @@ impl Modem {
             ident_misses: std::sync::atomic::AtomicU32::new(0),
             at_port_manual: AtomicBool::new(false),
             at: Mutex::new(None),
+            at_open: AtomicBool::new(false),
             at_cooldown: super::super::at::OpenCooldown::default(),
             at_sched: Scheduler::default(),
             ussd: Mutex::new(None),
@@ -235,6 +250,8 @@ impl Modem {
             lock_dialect_slot: Mutex::new(None),
             lock_status_slot: Mutex::new(None),
             sms: Mutex::new(None),
+            sms_partials: Mutex::new(sms::PartialStore::default()),
+            own_num_crsm_off: AtomicBool::new(false),
             params_cache: super::super::at::Ttl::new(Duration::from_secs(15)),
             usbnet_cache: super::super::at::Ttl::new(Duration::from_secs(30)),
             mode_cache: super::super::at::Ttl::new(Duration::from_secs(30)),
@@ -353,7 +370,7 @@ impl Modem {
         if let Some(e) = error_line(&resp) {
             return Err(crate::error::msg(format!("读取短信失败: {e}")));
         }
-        Ok(sms::group_sms_concat(sms::parse_sms_list(&resp), &concat))
+        Ok(self.merge_sms(sms::parse_sms_list(&resp), &concat))
     }
 
     /// 走 PDU 模式读短信：正文/号码/时间/分条全从 PDU 解出，不必再单独取拼接信息。
@@ -378,7 +395,7 @@ impl Modem {
             }
             Ok(sms::parse_pdu_list(&resp))
         })?;
-        Ok(sms::group_sms_concat(list, &concat))
+        Ok(self.merge_sms(list, &concat))
     }
 
     /// 是否要走 PDU 模式读短信（机型特例：文本模式回的"正文"其实是十六进制 PDU，
@@ -462,8 +479,25 @@ impl Modem {
     }
 
     /// 清空短信缓存（换卡 / 拔卡时调：旧卡的短信不能还挂在页面上）。
+    /// 把「本次读取 + 历史暂存」合成最终列表（跨读取重组长短信）。
+    fn merge_sms(
+        &self,
+        list: Vec<Sms>,
+        concat: &std::collections::HashMap<String, sms::ConcatInfo>,
+    ) -> Vec<Sms> {
+        self.sms_partials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .merge(list, concat)
+    }
+
     pub fn clear_sms_cache(&self) {
         *self.sms.lock().unwrap() = None;
+        // 换卡 / 拔卡：旧卡的长短信分片不能拼到新卡的短信上
+        self.sms_partials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // 换卡后模组可能回到默认存储区 ⇒ 让下次读短信重新应用 [sms] sms_memory
         *self.sms_mem_active.lock().unwrap() = None;
     }
@@ -544,7 +578,7 @@ impl Modem {
             model: self.model(),
             model_raw: self.model_raw(),
             at_port_manual: self.at_port_manual(),
-            running: self.at.lock().unwrap().is_some(),
+            running: self.is_running(),
             cell_scan_at: self.cell_scan_at(),
             identify: self.identify_info(),
         }
@@ -626,9 +660,13 @@ impl Modem {
             match AtPort::open(&port, self.baud, self.cmd_timeout) {
                 Ok(p) => {
                     *guard = Some(p);
+                    self.at_open
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     self.at_cooldown.on_ok();
                 }
                 Err(e) => {
+                    self.at_open
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                     self.at_cooldown.on_fail();
                     return Err(e);
                 }
@@ -802,8 +840,16 @@ impl Modem {
     /// 用于 `/api/at/port`：用户手动指定的命令口与系统探到的不同时整口换掉。
     /// 厂商/型号缓存由 `identify` 重填；短信缓存是旧口读到的，一并清掉。
     pub fn repoint(&self, port: &str) -> Result<()> {
-        *self.at.lock().unwrap() = None;
-        *self.port.lock().unwrap() = port.to_string();
+        // 换口必须**原子**完成：先放 `at` 锁再改 `port` 会让另一线程在窗口里
+        // 看到 `at=None` + 旧 port，于是把旧口又打开一遍（改口不生效，
+        // 甚至同一 tty 被双开）。锁顺序与 `with_at_prio` 一致：at → port。
+        {
+            let mut at = self.at.lock().unwrap_or_else(|e| e.into_inner());
+            *at = None;
+            self.at_open
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            *self.port.lock().unwrap_or_else(|e| e.into_inner()) = port.to_string();
+        }
         *self.usb_fp.lock().unwrap() = fingerprint_for(port);
         {
             // 切过去的口排到最前，其余保留（页面「其它 tty」据此显示）

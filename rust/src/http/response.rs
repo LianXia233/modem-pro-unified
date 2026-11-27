@@ -1,10 +1,14 @@
 //! 统一 JSON 响应：`{"code":<i64>,"data":<any>,"msg":"<string>"}`。
 //!
 //! 约定与前端契约一致：`code == 0` 表示成功，非 0 表示失败；`data` 为载荷。
+//!
+//! 响应对象先构造、再由连接任务写回（见 [`super::proto`]）：这里只负责把
+//! 「状态码 + JSON 信封 + 头」装进 [`Response`]，不碰 socket，因此 handler
+//! 在阻塞线程里调用它没有任何 IO 阻塞。
 
 use serde_json::{json, Value};
-use tiny_http::{Header, Request, Response, StatusCode};
 
+use super::proto::{Header, Request, Response, StatusCode};
 use crate::error::Result;
 
 const CONTENT_TYPE: &[u8] = b"application/json; charset=utf-8";
@@ -50,7 +54,7 @@ pub fn fail_status_data(
 /// ## 为什么必须走这里
 ///
 /// handler 拿到的是 `Request` 的所有权：一旦它带着 `Err` 返回，`Request` 已经被
-/// drop，网关层再也写不了任何字节 —— 连接上是空的，页面只见「无响应」，
+/// drop，连接层再也写不了任何字节 —— 客户端只会看到 500（由连接任务兜底），
 /// 排障时连一句原因都拿不到。凡是 handler 里原本写 `serde_json::to_value(x)?`
 /// 的地方，一律改成 `response::json_body(req, x)`，把失败变成信封里的 `msg`。
 pub fn json_body(req: Request, value: impl serde::Serialize) -> Result<()> {
@@ -69,6 +73,17 @@ pub fn to_value<T: serde::Serialize>(value: T) -> std::result::Result<Value, Str
     serde_json::to_value(value).map_err(|e| format!("序列化响应失败：{e}"))
 }
 
+/// 429 + `Retry-After`（登录失败限流）。
+pub fn too_many_requests(req: Request, retry_after: u64, message: &str) -> Result<()> {
+    let body = json!({ "code": -1, "data": null, "msg": message }).to_string();
+    let response = Response::from_string(body)
+        .with_status_code(StatusCode(429))
+        .with_header(content_type())
+        .with_header(no_cache())
+        .with_header(Header::new("Retry-After", retry_after.to_string()));
+    req.respond(response)
+}
+
 /// 成功并下发一个 Set-Cookie（登录用）。
 pub fn with_cookie(req: Request, data: Value, cookie: &str) -> Result<()> {
     let body = json!({ "code": 0, "data": data, "msg": "ok" }).to_string();
@@ -77,8 +92,7 @@ pub fn with_cookie(req: Request, data: Value, cookie: &str) -> Result<()> {
         .with_header(content_type())
         .with_header(no_cache())
         .with_header(set_cookie(cookie));
-    req.respond(response)?;
-    Ok(())
+    req.respond(response)
 }
 
 fn write(req: Request, status: u16, code: i64, data: Value, msg: &str) -> Result<()> {
@@ -87,13 +101,12 @@ fn write(req: Request, status: u16, code: i64, data: Value, msg: &str) -> Result
         .with_status_code(StatusCode(status))
         .with_header(content_type())
         .with_header(no_cache());
-    req.respond(response)?;
-    Ok(())
+    req.respond(response)
 }
 
 /// 禁止缓存的响应头（API 一律不缓存）。
 pub fn no_cache() -> Header {
-    Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..]).expect("static header")
+    Header::new("Cache-Control", "no-store")
 }
 
 fn content_type() -> Header {

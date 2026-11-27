@@ -30,7 +30,7 @@
 //!   用增量累加得到；进程重启归零）；
 //! - 跨重启的累计属于配额台账（`http/quota.rs`）的职责，它有自己的节流落盘策略。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -77,19 +77,30 @@ struct Prev {
     tx: u64,
 }
 
-/// 采样器：后台线程写、HTTP 处理器读。
+/// 采样器：后台任务写、HTTP 处理器读。
+///
+/// ## 为什么按模组分槽
+///
+/// 旧实现只有**一份** `iface + inner`：两台模组同时在线时，5 秒一次的
+/// `pick` 会在它们之间来回切换，每切一次就清空差值基线 —— 表现为速率掉 0、
+/// 曲线断档，`/api/traffic?modem_id=1` 还可能返回另一台模组的计数。
+/// 现在按 `modem_id` 各存一份，组网循环把「每台模组的数据网卡」一起推进来。
 pub struct IfStat {
-    /// 当前统计的接口名（空 = 还没识别出来 / 模组不在）。
-    ///
-    /// 用 `Mutex<String>` 而不是缓存一份：接口可能被重建（`eth2` → `eth3`），
-    /// 后台线程会在每拍重新校验并更新，读侧永远看到最新的那个。
-    iface: Mutex<String>,
-    /// 接口的底层驱动名（`rndis_host` / `qmi_wwan` / `cdc_mbim`…），排障用。
-    driver: Mutex<String>,
-    /// 速率与累计。
-    inner: Mutex<Inner>,
-    /// 后台线程是否已启动（防重复 `spawn`）。
+    /// 每台模组一份采样槽（`0` 预留给「按驱动兜底找数据口」的旧路径）。
+    slots: Mutex<HashMap<u32, Slot>>,
+    /// 后台任务是否已启动（防重复 `spawn`）。
     running: AtomicBool,
+}
+
+/// 一台模组的采样槽。
+#[derive(Default)]
+struct Slot {
+    /// 当前统计的接口名（空 = 还没识别出来 / 模组不在）。
+    iface: String,
+    /// 接口的底层驱动名（`rndis_host` / `qmi_wwan` / `cdc_mbim`…），排障用。
+    driver: String,
+    /// 速率与累计。
+    inner: Inner,
 }
 
 #[derive(Default)]
@@ -164,47 +175,53 @@ impl Default for IfStat {
 impl IfStat {
     pub fn new() -> Self {
         Self {
-            iface: Mutex::new(String::new()),
-            driver: Mutex::new(String::new()),
-            inner: Mutex::new(Inner::default()),
+            slots: Mutex::new(HashMap::new()),
             running: AtomicBool::new(false),
         }
     }
 
-    /// 当前接口名（空 = 未识别）。
-    pub fn iface(&self) -> String {
-        self.iface.lock().unwrap().clone()
+    /// 取（或建）某个模组的槽；**只持锁做内存操作**。
+    fn with_slot<T>(&self, id: u32, f: impl FnOnce(&mut Slot) -> T) -> T {
+        let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.entry(id).or_default())
     }
 
-    /// 设置/切换统计接口。接口名变化时清空差值基线（否则会算出一个巨大的假速率）。
+    /// 当前接口名（兼容 API：优先 0 号槽，没有就取第一台）。
+    pub fn iface(&self) -> String {
+        self.view_first().0
+    }
+
+    /// 设置/切换统计接口（0 号槽；兼容旧调用）。
+    pub fn set_iface(&self, name: &str) -> bool {
+        self.set_iface_for(0, name)
+    }
+
+    /// 设置某台模组的统计接口；变化时清空差值基线（否则会算出天文数字速率）。
     ///
     /// 返回是否真的变了（调用方据此决定要不要记日志）。
-    pub fn set_iface(&self, name: &str) -> bool {
+    pub fn set_iface_for(&self, id: u32, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty() {
             return false;
         }
-        let mut cur = self.iface.lock().unwrap();
-        if *cur == name {
-            return false;
-        }
-        let old = std::mem::replace(&mut *cur, name.to_string());
-        drop(cur);
-
-        // 驱动名：纯排障信息，读不到就留空
+        // 驱动名是 sysfs 读取，放在槽锁外做。
         let drv = crate::runtime::hostnic::iface_driver(name);
-        *self.driver.lock().unwrap() = drv.clone();
-
-        // 换口 ⇒ 计数器是另一套，基线必须丢掉，否则第一拍会算出
-        // 「(新口 rx - 旧口 rx) / 1s」这种天文数字。
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.prev = None;
-            g.miss_streak = 0;
+        let old = self.with_slot(id, |slot| {
+            if slot.iface == name {
+                return None;
+            }
+            let old = std::mem::replace(&mut slot.iface, name.to_string());
+            slot.driver = drv.clone();
+            slot.inner.prev = None;
+            slot.inner.miss_streak = 0;
             // 历史不清：曲线是「这台模组的链路速率」，换口正是要接着画
-        }
+            Some(old)
+        });
+        let Some(old) = old else {
+            return false;
+        };
         log::info!(
-            "流量采样接口：{} → {}（驱动 {}）",
+            "流量采样接口（模组 {id}）：{} → {}（驱动 {}）",
             if old.is_empty() { "(无)" } else { &old },
             name,
             if drv.is_empty() { "未知" } else { &drv }
@@ -228,79 +245,124 @@ impl IfStat {
         Some((rx, tx))
     }
 
-    /// 采一拍。`now` 传入是为了单测能控制时间。
+    /// 采一拍（0 号槽；兼容单测）。
+    pub fn tick_at(&self, now: Instant, wall_ms: i64) -> bool {
+        self.tick_for(0, now, wall_ms)
+    }
+
+    /// 采某台模组的一拍。`now` 传入是为了单测能控制时间。
     ///
     /// 返回 `true` 表示本拍成功读到了计数。
-    pub fn tick_at(&self, now: Instant, wall_ms: i64) -> bool {
-        let iface = self.iface();
+    pub fn tick_for(&self, id: u32, now: Instant, wall_ms: i64) -> bool {
+        let iface = self.with_slot(id, |s| s.iface.clone());
         if iface.is_empty() {
             return false;
         }
         let Some((rx, tx)) = Self::read_counters(&iface) else {
-            let mut g = self.inner.lock().unwrap();
-            g.miss_streak = g.miss_streak.saturating_add(1);
-            // 连续读不到 ⇒ 接口可能没了（拔模组 / 重建）。只记一次日志，避免刷屏。
-            if g.miss_streak == 3 {
-                log::debug!("接口 {iface} 连续 3 拍读不到统计（可能已消失）");
-            }
+            self.with_slot(id, |s| {
+                s.inner.miss_streak = s.inner.miss_streak.saturating_add(1);
+                if s.inner.miss_streak == 3 {
+                    log::debug!("模组 {id} 的接口 {iface} 连续 3 拍读不到统计（可能已消失）");
+                }
+            });
             return false;
         };
-
-        let mut g = self.inner.lock().unwrap();
-        g.miss_streak = 0;
-        g.last_ok_ms = wall_ms;
-        advance(&mut g, now, wall_ms, rx, tx);
+        self.with_slot(id, |s| {
+            s.inner.miss_streak = 0;
+            s.inner.last_ok_ms = wall_ms;
+            advance(&mut s.inner, now, wall_ms, rx, tx);
+        });
         true
     }
 
-    /// 采一拍（用当前时刻）。
+    /// 采一拍（用当前时刻，0 号槽）。
     pub fn tick(&self) {
-        self.tick_at(Instant::now(), crate::logging::unix_now_ms());
+        self.tick_for(0, Instant::now(), crate::logging::unix_now_ms());
     }
 
-    /// 给页面/接口用的快照。
+    /// 某台模组的会话累计 `(sent, recv)`（字节）；没有采样槽 = `None`。
+    ///
+    /// 配额优先用它：FM350 的 `AT+GTSTATIS` 回 ERROR，sysfs 才是唯一可靠口径。
+    pub fn totals_for(&self, id: u32) -> Option<(u64, u64)> {
+        let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        // 没有该模组的槽时退到 0 号槽（启动早期「按驱动兜底」的全局采样）——
+        // 否则服务刚起的头几十秒里配额/流量会显示「无数据」。
+        let slot = g.get(&id).or_else(|| g.get(&0))?;
+        if slot.iface.is_empty() {
+            return None;
+        }
+        Some((slot.inner.totals.session_sent, slot.inner.totals.session_recv))
+    }
+
+    /// 兼容 API：0 号槽，没有则取第一台。
     pub fn view(&self) -> IfStatView {
-        let iface = self.iface();
-        let driver = self.driver.lock().unwrap().clone();
-        let g = self.inner.lock().unwrap();
-        let up = g.last_up_bps;
-        let down = g.last_down_bps;
-        IfStatView {
-            iface: iface.clone(),
-            driver,
-            iface_up: if iface.is_empty() {
-                false
-            } else {
-                // ⚠️ 只排除 `down`，**不要**把 `unknown` 当坏状态：
-                // RNDIS / ECM 这类 USB 网卡没有传统链路层，`operstate` 常态就是
-                // `unknown`（实机 eth2 正是如此）。早先把它判成「未 UP」，
-                // 于是链路明明在跑、页面却挂个「未 UP」的黄标，误导排障。
-                std::fs::read_to_string(format!("/sys/class/net/{iface}/operstate"))
-                    .map(|s| s.trim() != "down")
-                    .unwrap_or(false)
-            },
-            supported: !iface.is_empty() && g.last_ok_ms > 0,
-            // 「算得出速率」= 至少有两个采样点（第一拍只有基线）
-            has_rate: g.history.len() >= 2,
-            up_bps: up,
-            down_bps: down,
-            up_text: fmt_bps(up),
-            down_text: fmt_bps(down),
-            iface_sent: g.totals.iface_sent,
-            iface_recv: g.totals.iface_recv,
-            session_sent: g.totals.session_sent,
-            session_recv: g.totals.session_recv,
-            sent: g.totals.session_sent,
-            recv: g.totals.session_recv,
-            interval_ms: SAMPLE_MS,
-            last_sample_ms: g.last_ok_ms,
-            history: g.history.iter().copied().collect(),
+        self.view_for(0)
+    }
+
+    /// 某台模组的快照（没有该槽时返回「未识别」）。
+    pub fn view_for(&self, id: u32) -> IfStatView {
+        let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = g.get(&id).or_else(|| g.get(&0)) else {
+            return IfStatView::empty();
+        };
+        build_view(slot)
+    }
+
+    fn view_first(&self) -> (String, String) {
+        let g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        match g.get(&0) {
+            Some(s) => (s.iface.clone(), s.driver.clone()),
+            None => g
+                .values()
+                .next()
+                .map(|s| (s.iface.clone(), s.driver.clone()))
+                .unwrap_or_default(),
         }
     }
 }
 
+/// 由槽生成对外快照（纯内存 + 一次 `operstate` 读）。
+fn build_view(slot: &Slot) -> IfStatView {
+    let iface = slot.iface.clone();
+    let driver = slot.driver.clone();
+    let g = &slot.inner;
+    let up = g.last_up_bps;
+    let down = g.last_down_bps;
+    IfStatView {
+        iface: iface.clone(),
+        driver,
+        iface_up: if iface.is_empty() {
+            false
+        } else {
+            // ⚠️ 只排除 `down`，**不要**把 `unknown` 当坏状态：
+            // RNDIS / ECM 这类 USB 网卡没有传统链路层，`operstate` 常态就是
+            // `unknown`（实机 eth2 正是如此）。早先把它判成「未 UP」，
+            // 于是链路明明在跑、页面却挂个「未 UP」的黄标，误导排障。
+            std::fs::read_to_string(format!("/sys/class/net/{iface}/operstate"))
+                .map(|s| s.trim() != "down")
+                .unwrap_or(false)
+        },
+        supported: !iface.is_empty() && g.last_ok_ms > 0,
+        // 「算得出速率」= 至少有两个采样点（第一拍只有基线）
+        has_rate: g.history.len() >= 2,
+        up_bps: up,
+        down_bps: down,
+        up_text: fmt_bps(up),
+        down_text: fmt_bps(down),
+        iface_sent: g.totals.iface_sent,
+        iface_recv: g.totals.iface_recv,
+        session_sent: g.totals.session_sent,
+        session_recv: g.totals.session_recv,
+        sent: g.totals.session_sent,
+        recv: g.totals.session_recv,
+        interval_ms: SAMPLE_MS,
+        last_sample_ms: g.last_ok_ms,
+        history: g.history.iter().copied().collect(),
+    }
+}
+
 /// `/api/traffic` 的响应体（也内嵌进 `/api/network/status` 的 `traffic`）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct IfStatView {
     /// 统计的接口名（`eth2` / `wwan0_1` …）；空 = 没识别到。
     pub iface: String,
@@ -335,34 +397,75 @@ pub struct IfStatView {
     pub history: Vec<Point>,
 }
 
-/// 起后台采样线程（全局只起一个）。
+impl IfStatView {
+    /// 没有任何采样槽时的快照（页面显示「未识别」，而不是旧槽的数据）。
+    pub fn empty() -> Self {
+        Self {
+            interval_ms: SAMPLE_MS,
+            ..Default::default()
+        }
+    }
+}
+
+/// 起后台采样任务（全局只起一个）。
 ///
 /// **不看有没有前端**：这是用户明确要求的「独立于页面生命周期」。
 /// 接口识别交给 `pick` 回调——它每拍都会被调用一次（内部有缓存，开销很小），
 /// 这样模组热插拔、接口重建都能自动跟上。
-pub fn spawn(stat: Arc<IfStat>, pick: impl Fn() -> Option<String> + Send + 'static) {
+///
+/// 计时由 Tokio `interval` 驱动（固定 [`SAMPLE_MS`]），单拍（读 sysfs）进阻塞池；
+/// 旧的 `thread::sleep` 常驻线程已移除。
+///
+/// `pick` 每 5 秒调用一次，返回**每台在跑模组**的 `(modem_id, 数据网卡)`；
+/// 一台都没识别出来时可以返回 `[(0, 按驱动兜底找到的口)]`，返回空 vec 表示
+/// 本轮没有新的网卡（已有槽继续按旧口采样）。
+pub fn spawn(
+    stat: Arc<IfStat>,
+    pick: impl Fn() -> Vec<(u32, String)> + Send + 'static,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) {
     if stat.running.swap(true, Ordering::SeqCst) {
         return; // 已经起过
     }
-    crate::runtime::supervise("ifstat", move || {
-        log::info!("流量采样线程已启动：固定 {SAMPLE_MS}ms 一拍（不依赖前端连接）");
-        let mut last_pick = Instant::now() - Duration::from_secs(3600);
-        loop {
+    log::info!("流量采样任务已启动：固定 {SAMPLE_MS}ms 一拍（不依赖前端连接）");
+    #[derive(Default)]
+    struct Local {
+        last_pick: HashMap<u32, Instant>,
+    }
+    crate::runtime::periodic::spawn(
+        crate::runtime::periodic::Spec::new("ifstat", Duration::from_millis(SAMPLE_MS)),
+        Local::default(),
+        move |local| {
             let tick_start = Instant::now();
-            // 接口每 5 秒重认一次：够快跟上热插拔，又不至于每拍都扫 sysfs
-            if last_pick.elapsed() >= Duration::from_secs(5) {
-                last_pick = tick_start;
-                if let Some(name) = pick() {
-                    stat.set_iface(&name);
+            let wall = crate::logging::unix_now_ms();
+            let mut ticked: Vec<u32> = Vec::new();
+            // ① 本轮识别到的模组：每 5 秒重认网卡（按模组独立计时），然后采一拍
+            for (id, name) in pick() {
+                let refresh = local
+                    .last_pick
+                    .get(&id)
+                    .map(|t| tick_start.saturating_duration_since(*t) >= Duration::from_secs(5))
+                    .unwrap_or(true);
+                if refresh {
+                    local.last_pick.insert(id, tick_start);
+                    stat.set_iface_for(id, &name);
+                }
+                stat.tick_for(id, tick_start, wall);
+                ticked.push(id);
+            }
+            // ② 已有槽但本轮 pick 没给（探测暂时失败）：继续按旧口采，不清基线
+            let ids: Vec<u32> = {
+                let g = stat.slots.lock().unwrap_or_else(|e| e.into_inner());
+                g.keys().copied().collect()
+            };
+            for id in ids {
+                if !ticked.contains(&id) {
+                    stat.tick_for(id, tick_start, wall);
                 }
             }
-            stat.tick_at(tick_start, crate::logging::unix_now_ms());
-
-            // 固定节拍：扣掉本拍耗时，避免「1s + 处理时间」越跑越偏
-            let spent = tick_start.elapsed();
-            std::thread::sleep(Duration::from_millis(SAMPLE_MS).saturating_sub(spent));
-        }
-    });
+        },
+        shutdown.clone(),
+    );
 }
 
 #[cfg(test)]
@@ -374,9 +477,10 @@ mod tests {
     /// 刻意不复制一遍「怎么算差值、怎么裁剪历史」：那样测的就是测试自己的实现，
     /// 生产代码改坏了也发现不了。
     fn with_counts(stat: &IfStat, at: Instant, rx: u64, tx: u64) {
-        let mut g = stat.inner.lock().unwrap();
-        g.last_ok_ms = 1_000;
-        advance(&mut g, at, 1_000, rx, tx);
+        stat.with_slot(0, |s| {
+            s.inner.last_ok_ms = 1_000;
+            advance(&mut s.inner, at, 1_000, rx, tx);
+        });
     }
 
     #[test]
@@ -454,8 +558,8 @@ mod tests {
     fn switching_iface_drops_baseline() {
         // 换口（eth2 → eth3）时基线必须丢掉，否则第一拍会算出巨大假速率
         let st = IfStat::new();
-        *st.iface.lock().unwrap() = "eth2".to_string();
+        st.with_slot(0, |s| s.iface = "eth2".to_string());
         st.set_iface("eth3");
-        assert!(st.inner.lock().unwrap().prev.is_none());
+        assert!(st.with_slot(0, |s| s.inner.prev.is_none()));
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::modem::at::AtPreset;
 
-use super::{any_line, Vendor, VendorSpec};
+use super::{any_line, UsbnetWrite, Vendor, VendorSpec};
 
 pub struct Spec;
 
@@ -20,6 +20,11 @@ impl VendorSpec for Spec {
 
     fn detect(&self, lines: &[String]) -> bool {
         any_line(lines, &["QUECTEL"])
+    }
+
+    /// 移远的 `AT+QCFG="usbnet",N` 是这套档位表的原生方言，逐档可用。
+    fn usbnet_write(&self, _value: u8) -> UsbnetWrite {
+        UsbnetWrite::Allow
     }
 
     fn at_presets(&self) -> Vec<AtPreset> {

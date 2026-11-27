@@ -2,6 +2,7 @@
 
 mod addr;
 
+#[cfg_attr(not(unix), allow(unused_imports))]
 pub(crate) use addr::format_ipv6_bytes;
 mod airplane;
 pub mod apn_auto;

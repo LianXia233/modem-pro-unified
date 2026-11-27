@@ -80,7 +80,7 @@ pub(crate) const MODEM_REFRESH_EVERY: i64 = 300;
 /// 于是内置 WebUI 的 WS 推送永远收不到 traffic 事件、速率一直是 0。
 /// 换成 sysfs 之后，WS 推送与 `/api/traffic`、`/api/network/status` 三处同源。
 pub fn push_traffic(state: &AppState, modem: &Modem) {
-    let view = state.ifstat.view();
+    let view = state.ifstat.view_for(modem.id);
     if !view.supported {
         return;
     }

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{response, AppState};
@@ -31,7 +31,7 @@ pub fn handle(req: Request, state: &AppState, query: &HashMap<String, String>) -
     // 于是 `supported=false`、速率与累计恒为 0，页面四个指标全空。
     // 现在改成「网卡实际字节数」，与 `/api/traffic` 完全同源 ——
     // 两个接口看到的是同一份数字。
-    if let Ok(t) = serde_json::to_value(state.ifstat.view()) {
+    if let Ok(t) = serde_json::to_value(state.ifstat.view_for(modem.id)) {
         value["traffic"] = t;
     }
     // 进缓存：快照页免发 AT（network_status 是一次串口会话，代价不小）

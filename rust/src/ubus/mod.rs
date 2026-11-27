@@ -68,4 +68,9 @@ impl UbusClient {
     pub fn session_valid(&self, sid: &str) -> Result<bool> {
         session::valid(self, sid)
     }
+
+    /// `session.destroy`：注销会话（登出）。
+    pub fn session_destroy(&self, sid: &str) -> Result<()> {
+        session::destroy(self, sid)
+    }
 }

@@ -70,6 +70,7 @@ pub mod session;
 pub mod signal;
 pub mod signal_history;
 pub mod sim;
+pub mod sms_auth;
 pub mod sms_delete;
 pub mod sms_read;
 pub mod sms_send;
@@ -168,7 +169,7 @@ pub fn band_lock_params(
 /// 备份不落盘，下一次恢复就找不回原值；状态不带 `warning`，用户就不知道
 /// 广和通 MTK 平台要重启模组才生效。收尾只有一处，两条入口就不会分叉。
 pub fn imei_done(
-    req: tiny_http::Request,
+    req: crate::http::Request,
     state: &AppState,
     modem: &Modem,
     outcome: crate::error::Result<(String, Option<String>, crate::runtime::store::ImeiBackup)>,

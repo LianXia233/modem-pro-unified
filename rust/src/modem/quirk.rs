@@ -61,7 +61,7 @@ fn table() -> &'static Vec<Quirk> {
             Vec::new()
         });
         // 长关键字优先：`T99W` 与 `T99W640` 同时命中时取更具体的
-        v.sort_by(|a, b| b.match_key.len().cmp(&a.match_key.len()));
+        v.sort_by_key(|q| std::cmp::Reverse(q.match_key.len()));
         v
     })
 }

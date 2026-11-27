@@ -1,16 +1,63 @@
-//! 运行时支撑：PID 文件 / 信号 / 拨号器回收 / 后台巡检。
+//! 运行时支撑：Tokio 句柄 / PID 文件 / 信号 / 拨号器回收 / 后台巡检。
 
 pub mod dialer;
 pub mod hostnic;
 pub mod ifstat;
 pub mod ntp;
+pub mod periodic;
 pub mod pid;
 pub mod scheduler;
 pub mod signals;
 pub mod store;
 pub mod tz;
 
+use std::sync::OnceLock;
 use std::time::Duration;
+
+/// 全局 Tokio 句柄（`run()` 建立运行时后立即写入）。
+///
+/// 存在的理由：`http::tasks::Registry` / 拨号协调器 / 设备复位等路径都是
+/// **同步**代码里发起「后台长任务」，它们拿不到 `&Runtime`。旧实现直接
+/// `std::thread::spawn`，既不受运行时监管，也无法在优雅退出时统一收尾；
+/// 现在统一投递到 Tokio 阻塞池（进程退出时运行时会等待/回收）。
+static HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+/// 由 `lib::run` 在运行时建好后调用一次。
+pub fn set_runtime_handle(handle: tokio::runtime::Handle) {
+    let _ = HANDLE.set(handle);
+}
+
+/// 在后台跑一个阻塞任务（不等待、不传播 panic）。
+///
+/// 没有运行时（单测 / `wan-client` 子命令）时退回一条临时线程 —— 语义与旧
+/// `std::thread::spawn` 完全一致，保证库代码在任意上下文可用。
+pub fn spawn_blocking_detached<F>(name: &'static str, f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    if let Some(handle) = HANDLE.get() {
+        let task = handle.spawn_blocking(f);
+        // 只记结果，不 join：这些任务的生命周期由业务状态机管理
+        handle.spawn(async move {
+            if let Err(e) = task.await {
+                log::error!("后台阻塞任务 {name} 异常结束: {e}");
+            }
+        });
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                log::error!("后台阻塞任务 {name} panic");
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("启动后台阻塞任务 {name} 失败: {e}");
+    }
+}
+
+
 
 /// 崩溃重启前的退避：正常循环不会退出，`Ok` 只可能是外部要求停止。
 const RESTART_BACKOFF: Duration = Duration::from_secs(5);

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{request, response, schedule, AppState};

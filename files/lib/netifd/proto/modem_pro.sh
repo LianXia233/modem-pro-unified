@@ -24,6 +24,9 @@
 proto_modem_pro_init_config() {
 	available=1
 	no_device=0
+	# netifd 的 `ifup -R` / `ubus call network.interface.X renew` 会调到下面的
+	# proto_modem_pro_renew；不声明的话 netifd 不认这个生命周期。
+	renew_handler=1
 
 	# ---- IPv4（交给 udhcpc）----
 	proto_config_add_string "hostname"
@@ -71,7 +74,7 @@ proto_modem_pro_setup() {
 
 	local hostname clientid vendorid broadcast reqopts
 	local reqaddress reqprefix ip6prefix ip6prefixes ip6ifaceid soltimeout accept_ra extendprefix
-	local metric mtu zone opt mp_no_v6 fix_ra
+	local metric mtu zone opt mp_no_v6 fix_ra PD
 
 	json_get_vars hostname clientid vendorid broadcast reqopts
 	json_get_vars reqaddress reqprefix ip6prefix ip6ifaceid soltimeout accept_ra extendprefix
@@ -91,7 +94,7 @@ proto_modem_pro_setup() {
 	# mp_no_v6=1：本接口不再承担 IPv6（350 系列由 modem<id>_6 全权负责）。
 	# 此时**不能**把 accept_ra 打开 —— 否则内核会在主网卡上自行 SLAAC 一份地址，
 	# 和兄弟接口的 odhcp6c 抢同一条链路，v6 接口反而可能一直空着。
-	NO_V6="${mp_no_v6:-0}"
+	local NO_V6="${mp_no_v6:-0}"
 	fix_ra=""
 	if [ "$NO_V6" = "1" ]; then
 		logger -t modem-pro "接口 $interface 只跑 IPv4（mp_no_v6=1，IPv6 走独立 v6 接口）"
@@ -100,9 +103,17 @@ proto_modem_pro_setup() {
 	fi
 
 	local oopts=""
+	local PD=""
 	[ -n "$reqaddress" ] && [ "$reqaddress" != "auto" ] && append oopts "-N$reqaddress"
+	# IA_PD 意图必须**显式**告诉 Rust 侧：
+	#   · 未设/auto → "-P0"（请求 PD、不给长度 hint，官方 dhcpv6 的默认）
+	#   · no        → 一个 -P 都不给（odhcp6c 不发 IA_PD）
+	#   · 其它      → "-P<n>" 原样透传
+	# 旧实现把 no 与 auto 混为一谈，Rust 又按「oopts 里有没有 -P」猜意图，
+	# 猜不到就补 -P0 —— 用户在 LuCI 选「disabled」后照样申请 PD。
 	case "$reqprefix" in
-		""|auto|no) ;;
+		""|auto) append oopts "-P0" ;;
+		no) PD="no" ;;
 		*) append oopts "-P$reqprefix" ;;
 	esac
 	[ -n "$ip6ifaceid" ] && append oopts "-i$ip6ifaceid"
@@ -132,6 +143,7 @@ proto_modem_pro_setup() {
 	proto_export "MP_IFACE=$iface"
 	proto_export "MP_UOPTS=$uopts"
 	proto_export "MP_OOPTS=$oopts"
+	proto_export "MP_PD=$PD"
 	proto_export "MP_NO_V6=$NO_V6"
 	proto_export "MP_FIX_ACCEPT_RA=$fix_ra"
 	[ -n "$ip6prefixes" ] && proto_export "USERPREFIX=$ip6prefixes"
@@ -150,6 +162,16 @@ proto_modem_pro_setup() {
 	logger -t modem-pro "启动接口 $interface（设备 $iface）: v4=[$uopts] v6=[$oopts] 手工前缀=[$ip6prefixes] 自动跟随=$ep"
 
 	proto_run_command "$interface" /usr/lib/modem-pro/mp-client.sh
+}
+
+# 续租：把 SIGUSR1 交给**协议命令**（exec 之后的 `modemd wan-client`），由它
+# 读取 pidfile 再转给 udhcpc。**绝不能**直接按旧 shim 的写法把 SIGUSR1 发给
+# udhcpc：命令进程已被 modemd 顶替，未装处理器时默认动作是终止进程 ——
+# 一次 renew 会把整条接口打死。
+proto_modem_pro_renew() {
+	local interface="$1"
+	local sigusr1="$(kill -l SIGUSR1)"
+	[ -n "$sigusr1" ] && proto_kill_command "$interface" $sigusr1
 }
 
 proto_modem_pro_teardown() {

@@ -51,7 +51,10 @@ pub(crate) fn set_used_with(
         // 没有历史比例可依：整包记到下行（下行通常占大头），总比记在上行更接近实情
         (0, total)
     } else {
-        let up = total.saturating_mul(rec.used_up) / sum;
+        let up = total
+            .saturating_mul(rec.used_up)
+            .checked_div(sum)
+            .unwrap_or(0);
         (up, total.saturating_sub(up))
     };
     rec.used_up = up;
@@ -62,8 +65,28 @@ pub(crate) fn set_used_with(
 }
 
 /// 一次评估：采样 → 滚动周期 → 累计用量 → 超限动作 → 落盘 → 出状态。
+///
+/// 采样优先用 **sysfs 网卡计数**：FM350/RW350 的 `AT+GTSTATIS` 回 ERROR，
+/// 旧实现因此 `supported=false`、超量也不断网（页面有流量、配额形同虚设）。
+/// 没有 sysfs 槽（非主机侧拨号 / 刚启动）时才退回模组 AT 计数器。
 pub fn evaluate(state: &AppState, modem: &Arc<Modem>) -> QuotaState {
-    evaluate_with(&state.quota, &state.cfg.quota, modem)
+    let sample = match state.ifstat.totals_for(modem.id) {
+        Some((sent, recv)) if sent > 0 || recv > 0 => TrafficSample {
+            modem_id: modem.id,
+            supported: true,
+            kind: crate::modem::model::KIND_COUNTER.to_string(),
+            cmd: "sysfs".to_string(),
+            tx_bytes: sent,
+            rx_bytes: recv,
+            tx_rate_bps: 0,
+            rx_rate_bps: 0,
+            estimated: false,
+            note: Some("按网卡实际字节数统计（sysfs）".to_string()),
+            raw: None,
+        },
+        _ => modem.traffic(),
+    };
+    evaluate_with_sample(&state.quota, &state.cfg.quota, modem, sample)
 }
 
 /// 同 [`evaluate`]，但直接吃台账与配置段。
@@ -72,11 +95,21 @@ pub(crate) fn evaluate_with(
     cfg: &QuotaConfig,
     modem: &Arc<Modem>,
 ) -> QuotaState {
+    let sample = modem.traffic();
+    evaluate_with_sample(store, cfg, modem, sample)
+}
+
+/// 用**指定采样**做一次评估（`evaluate` 用它注入 sysfs 口径）。
+pub(crate) fn evaluate_with_sample(
+    store: &QuotaStore,
+    cfg: &QuotaConfig,
+    modem: &Arc<Modem>,
+    sample: TrafficSample,
+) -> QuotaState {
     let id = modem.id;
     let mut rec = store.get(id);
     let s = settings_with(store, cfg, id);
 
-    let sample = modem.traffic();
     if !sample.supported {
         // 没有计数器就没法计量：如实告诉界面，不动数据连接
         return QuotaState::idle(id, &s, false, sample.note.clone());
@@ -259,6 +292,17 @@ fn roll_period(rec: &mut QuotaRecord, s: &QuotaSettings, now: i64) {
 
 /// 把这一次采样算进本周期用量。
 fn accumulate(rec: &mut QuotaRecord, s: &TrafficSample, now: i64) {
+    // 数据源变了（AT 计数器 ↔ sysfs）：量纲不同，只重建基线，不计增量。
+    if !s.cmd.is_empty() && !rec.last_source.is_empty() && rec.last_source != s.cmd {
+        rec.last_source = s.cmd.clone();
+        rec.last_tx = s.tx_bytes;
+        rec.last_rx = s.rx_bytes;
+        rec.last_sample_at = now;
+        return;
+    }
+    if !s.cmd.is_empty() {
+        rec.last_source = s.cmd.clone();
+    }
     let first = rec.last_sample_at <= 0;
     if s.kind == crate::modem::model::KIND_RATE {
         if !first {

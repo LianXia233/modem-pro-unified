@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use tiny_http::{Method, Request};
+use crate::http::{Method, Request};
 
 use crate::error::Result;
 use crate::http::{request, response, AppState};
@@ -19,7 +19,7 @@ use super::modem_by_query;
 const MAX_CMD_LEN: usize = 128;
 
 pub fn handle(mut req: Request, state: &AppState, query: &HashMap<String, String>) -> Result<()> {
-    if *req.method() != Method::Post {
+    if req.method() != Method::Post {
         return response::fail(req, -1, "method not allowed, use POST");
     }
     let params = request::merge_form(query, &request::read_body(&mut req));

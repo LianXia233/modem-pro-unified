@@ -436,8 +436,16 @@ pub fn parse_timezone(spec: &str) -> Option<i64> {
 /// 启动后台同步线程（`enabled=false` 时只写一条日志并返回）。
 ///
 /// `on_change` 在每次状态变化后调用（推送 WS 用），避免 runtime 反向依赖 http。
-pub fn spawn<F>(cfg: crate::config::NtpConfig, on_change: F)
-where
+/// 启动 NTP 同步（Tokio 周期任务）。
+///
+/// 计时交给 `tokio::time::interval(1s)`（既能按计划尝试，也能秒级响应
+/// `POST /api/ntp/sync` 的 FORCE 标志）；真正的 UDP 查询与状态更新在阻塞池里跑。
+/// `shutdown` 置位后下一拍边界退出 —— 旧实现是一条永远不退出的裸线程。
+pub fn spawn<F>(
+    cfg: crate::config::NtpConfig,
+    on_change: F,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) where
     F: Fn(&Status) + Send + Sync + 'static,
 {
     let servers = cfg.normalized_servers();
@@ -474,112 +482,128 @@ where
 
     let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 10) as u64);
     let on_change = Arc::new(on_change);
-    crate::runtime::supervise("ntp", move || {
-        let mut phase = Phase::Fast;
-        let mut attempts = 0u32;
-        let mut next_at = system_now() + FIRST_DELAY;
-        let mut last_logged_err = String::new();
-        log::info!("NTP 同步已启动：服务器 {:?}，3 秒后首次尝试", servers);
-        loop {
-            // 每 1 秒醒一次：既能按时执行，也能秒级响应「立即同步」
-            let now = system_now();
-            let forced = FORCE.swap(false, Ordering::Relaxed);
-            if !forced && now < next_at {
+    log::info!("NTP 同步已启动：服务器 {:?}，3 秒后首次尝试", servers);
+    let initial = NtpLoop {
+        phase: Phase::Fast,
+        attempts: 0,
+        next_at: system_now() + FIRST_DELAY,
+        last_logged_err: String::new(),
+    };
+    crate::runtime::periodic::spawn(
+        crate::runtime::periodic::Spec::new("ntp", Duration::from_secs(1)),
+        initial,
+        move |state| state.tick(&servers, &st, on_change.as_ref(), timeout),
+        shutdown.clone(),
+    );
+}
+
+/// NTP 循环的跨拍状态（原来的 `loop` 局部变量，现在随周期任务保留）。
+struct NtpLoop {
+    phase: Phase,
+    attempts: u32,
+    next_at: i64,
+    last_logged_err: String,
+}
+
+impl NtpLoop {
+    /// 一拍：没到点就只更新倒计时；到点（或 FORCE）就同步一次。
+    fn tick<F>(&mut self, servers: &[String], st: &Arc<Mutex<Status>>, on_change: &F, timeout: Duration)
+    where
+        F: Fn(&Status),
+    {
+        let now = system_now();
+        let forced = FORCE.swap(false, Ordering::Relaxed);
+        if !forced && now < self.next_at {
+            let mut s = st.lock().unwrap();
+            s.next_in_secs = (self.next_at - now).max(0);
+            return;
+        }
+
+        {
+            let mut s = st.lock().unwrap();
+            s.last_try_at = crate::logging::rfc3339(unix_now());
+            s.next_in_secs = 0;
+        }
+
+        match query_any(servers, timeout) {
+            Ok(sample) => {
+                crate::logging::set_clock_offset(sample.offset_secs);
+                let mut s = st.lock().unwrap();
+                s.synced = true;
+                s.source = "ntp";
+                s.server = sample.server.clone();
+                s.offset_secs = sample.offset_secs;
+                s.delay_ms = sample.delay_ms;
+                s.last_ok_at = crate::logging::rfc3339(unix_now());
+                s.last_error.clear();
+                s.ok_count += 1;
+                s.phase = Phase::Steady;
+                s.attempts = 0;
+                s.next_in_secs = STEADY_INTERVAL;
+                log::info!(
+                    "NTP 已同步：{} 偏移 {:+.3}s（往返 {}ms），下次 20 分钟后",
+                    sample.server,
+                    sample.offset_secs,
+                    sample.delay_ms
+                );
+                on_change(&s);
+                self.phase = Phase::Steady;
+                self.attempts = 0;
+                self.next_at = system_now() + STEADY_INTERVAL;
+                self.last_logged_err.clear();
+            }
+            Err(e) => {
+                self.attempts += 1;
+                let (next_phase, interval, note) = match self.phase {
+                    Phase::Fast if self.attempts >= FAST_TRIES => (
+                        Phase::Slow,
+                        SLOW_INTERVAL,
+                        format!("前 {FAST_TRIES} 次（每 3 秒）都没成功，退避到每 1 分钟"),
+                    ),
+                    Phase::Fast => (Phase::Fast, FAST_INTERVAL, String::new()),
+                    Phase::Slow if self.attempts >= SLOW_TRIES => (
+                        Phase::Steady,
+                        STEADY_INTERVAL,
+                        format!("又 {SLOW_TRIES} 次（每 1 分钟）都没成功，转为每 20 分钟"),
+                    ),
+                    Phase::Slow => (Phase::Slow, SLOW_INTERVAL, String::new()),
+                    Phase::Steady => (Phase::Steady, STEADY_INTERVAL, String::new()),
+                };
                 {
                     let mut s = st.lock().unwrap();
-                    s.next_in_secs = (next_at - now).max(0);
-                }
-                std::thread::sleep(Duration::from_secs(1));
-                continue;
-            }
-            let _ = forced;
-
-            {
-                let mut s = st.lock().unwrap();
-                s.last_try_at = crate::logging::rfc3339(unix_now());
-                s.next_in_secs = 0;
-            }
-
-            match query_any(&servers, timeout) {
-                Ok(sample) => {
-                    crate::logging::set_clock_offset(sample.offset_secs);
-                    let mut s = st.lock().unwrap();
-                    s.synced = true;
-                    s.source = "ntp";
-                    s.server = sample.server.clone();
-                    s.offset_secs = sample.offset_secs;
-                    s.delay_ms = sample.delay_ms;
-                    s.last_ok_at = crate::logging::rfc3339(unix_now());
-                    s.last_error.clear();
-                    s.ok_count += 1;
-                    s.phase = Phase::Steady;
-                    s.attempts = 0;
-                    s.next_in_secs = STEADY_INTERVAL;
-                    log::info!(
-                        "NTP 已同步：{} 偏移 {:+.3}s（往返 {}ms），下次 20 分钟后",
-                        sample.server,
-                        sample.offset_secs,
-                        sample.delay_ms
-                    );
+                    s.synced = s.ok_count > 0;
+                    s.source = if s.ok_count > 0 { "ntp" } else { "system" };
+                    s.attempts = self.attempts;
+                    s.phase = next_phase;
+                    s.fail_count += 1;
+                    s.next_in_secs = interval;
+                    s.last_error = e.clone();
+                    // 阶段没变时不刷屏：同一错误只记一次
+                    if note.is_empty() && self.last_logged_err != e {
+                        log::warn!(
+                            "NTP 同步失败（{}/{}）：{e}",
+                            self.attempts,
+                            match self.phase {
+                                Phase::Fast => FAST_TRIES,
+                                Phase::Slow => SLOW_TRIES,
+                                Phase::Steady => 0,
+                            }
+                        );
+                    }
+                    if !note.is_empty() {
+                        log::warn!("{note}；最后一次错误：{e}");
+                    }
                     on_change(&s);
-                    phase = Phase::Steady;
-                    attempts = 0;
-                    next_at = system_now() + STEADY_INTERVAL;
-                    last_logged_err.clear();
                 }
-                Err(e) => {
-                    attempts += 1;
-                    let (next_phase, interval, note) = match phase {
-                        Phase::Fast if attempts >= FAST_TRIES => (
-                            Phase::Slow,
-                            SLOW_INTERVAL,
-                            format!("前 {FAST_TRIES} 次（每 3 秒）都没成功，退避到每 1 分钟"),
-                        ),
-                        Phase::Fast => (Phase::Fast, FAST_INTERVAL, String::new()),
-                        Phase::Slow if attempts >= SLOW_TRIES => (
-                            Phase::Steady,
-                            STEADY_INTERVAL,
-                            format!("又 {SLOW_TRIES} 次（每 1 分钟）都没成功，转为每 20 分钟"),
-                        ),
-                        Phase::Slow => (Phase::Slow, SLOW_INTERVAL, String::new()),
-                        Phase::Steady => (Phase::Steady, STEADY_INTERVAL, String::new()),
-                    };
-                    {
-                        let mut s = st.lock().unwrap();
-                        s.synced = s.ok_count > 0;
-                        s.source = if s.ok_count > 0 { "ntp" } else { "system" };
-                        s.attempts = attempts;
-                        s.phase = next_phase;
-                        s.fail_count += 1;
-                        s.next_in_secs = interval;
-                        s.last_error = e.clone();
-                        // 阶段没变时不刷屏：同一错误只记一次
-                        if note.is_empty() && last_logged_err != e {
-                            log::warn!(
-                                "NTP 同步失败（{}/{}）：{e}",
-                                attempts,
-                                match phase {
-                                    Phase::Fast => FAST_TRIES,
-                                    Phase::Slow => SLOW_TRIES,
-                                    Phase::Steady => 0,
-                                }
-                            );
-                        }
-                        if !note.is_empty() {
-                            log::warn!("{note}；最后一次错误：{e}");
-                        }
-                        on_change(&s);
-                    }
-                    last_logged_err = e;
-                    if next_phase != phase {
-                        phase = next_phase;
-                        attempts = 0;
-                    }
-                    next_at = system_now() + interval;
+                self.last_logged_err = e;
+                if next_phase != self.phase {
+                    self.phase = next_phase;
+                    self.attempts = 0;
                 }
+                self.next_at = system_now() + interval;
             }
         }
-    });
+    }
 }
 
 // ---------- 便捷 trait（把 ToSocketAddrs 的错误统一成 String） ----------

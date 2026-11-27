@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use serde_json::json;
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{request, response, AppState};
@@ -22,7 +22,7 @@ pub fn handle(mut req: Request, state: &AppState, query: &HashMap<String, String
     let ports = crate::modem::ports_list();
     let supported = cfg!(unix);
 
-    let is_get = matches!(req.method(), tiny_http::Method::Get);
+    let is_get = matches!(req.method(), crate::http::Method::Get);
     if is_get {
         return response::ok(
             req,
@@ -34,7 +34,7 @@ pub fn handle(mut req: Request, state: &AppState, query: &HashMap<String, String
             }),
         );
     }
-    if !matches!(req.method(), tiny_http::Method::Post) {
+    if !matches!(req.method(), crate::http::Method::Post) {
         return response::fail(req, -1, "method not allowed, use GET/POST");
     }
 

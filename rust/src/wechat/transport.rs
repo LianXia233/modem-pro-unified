@@ -10,16 +10,24 @@
 //!    「连上了但业务报错」要看 stderr 与返回体。
 
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::error::{msg, Result};
 
 /// `curl` 可执行文件是否可用（顺带测一下 `-V` 能不能跑）。
+///
+/// 缓存结果：旧实现**每次**发送都先 fork 一次 `curl -V`（一次推送至少两次
+/// fork/exec），而且在 `run()` 里无条件调用 —— 若 PATH 上的 `curl` 被包装脚本
+/// 卡住，调用线程会永久挂起。可执行文件在进程生命周期内不会变，缓存安全。
 pub fn available() -> bool {
-    Command::new("curl")
-        .arg("-V")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("curl")
+            .arg("-V")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
 }
 
 /// POST 一个 JSON 正文，返回响应正文。

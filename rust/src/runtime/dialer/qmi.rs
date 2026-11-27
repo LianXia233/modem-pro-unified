@@ -117,7 +117,15 @@ pub fn take(buf: &mut Vec<u8>) -> Option<Message> {
     }
     let len = u16::from_le_bytes([buf[1], buf[2]]) as usize;
     let total = len + 1;
-    if total < 13 || buf.len() < total {
+    if total < 13 {
+        // 长度字段明显错误（USB 短包 / 流错位）。**必须推进缓冲区**：
+        // 旧实现直接 return None，坏帧永远留在队首，之后每一笔事务都
+        // 读不到自己的应答（表现是 Start 超时、随后全部超时）。
+        // 与 MBIM 侧一致：每次只丢 1 字节再找帧头。
+        buf.drain(..1);
+        return None;
+    }
+    if buf.len() < total {
         return None;
     }
     let service = buf[4];
@@ -514,6 +522,9 @@ pub struct RuntimeSettings {
     pub gateway: Option<Ipv4Addr>,
     pub subnet: Option<Ipv4Addr>,
     pub dns: Vec<Ipv4Addr>,
+    /// IPv6 DNS（TLV 0x27 / 0x28）。旧实现只解析 0x15/0x16，纯 IPv6 网络的
+    /// DNS 信息全部丢失。
+    pub dns6: Vec<Ipv6Addr>,
     pub mtu: Option<u32>,
     pub ipv6: Option<(Ipv6Addr, u8)>,
     pub ipv6_gateway: Option<(Ipv6Addr, u8)>,
@@ -539,6 +550,11 @@ pub fn parse_runtime(payload: &[u8]) -> RuntimeSettings {
         match kind {
             0x15 => out.dns.extend(ipv4(v)),
             0x16 => out.dns.extend(ipv4(v)),
+            0x27 | 0x28 => {
+                if let Some((ip, _)) = ipv6(v) {
+                    out.dns6.push(ip);
+                }
+            }
             0x1E => out.ipv4 = ipv4(v),
             0x20 => out.gateway = ipv4(v),
             0x21 => out.subnet = ipv4(v),
@@ -618,6 +634,27 @@ mod tests {
         let mut junk = vec![0xAA, 0xBB];
         assert!(take(&mut junk).is_none());
         assert_eq!(junk, vec![0xBB]);
+    }
+
+    #[test]
+    fn take_recovers_from_impossible_length_instead_of_stalling() {
+        // 帧长字段被读成 < 12（USB 短包 / 错位）：旧实现 return None 且不推进，
+        // 坏帧永远卡在队首，之后每一笔事务都超时。现在必须丢掉 1 字节重同步，
+        // 并在后续字节里重新找到合法帧。
+        let good = ctl_sync(42);
+        let mut buf = vec![0x01, 0x02, 0x00]; // total = 3 < 13
+        buf.extend_from_slice(&good);
+        // 第一次调用丢掉 1 字节并返回 None；循环调用直到拿到 good
+        let mut got = None;
+        for _ in 0..8 {
+            if let Some(m) = take(&mut buf) {
+                got = Some(m);
+                break;
+            }
+        }
+        let m = got.expect("坏长度之后必须还能读到合法帧");
+        assert_eq!(m.transaction, 42);
+        assert!(buf.is_empty());
     }
 
     #[test]

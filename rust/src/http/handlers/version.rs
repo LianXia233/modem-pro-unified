@@ -1,6 +1,6 @@
 //! `GET /api/version` —— 版本 + 运行时信息（免登录）。
 
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{response, AppState};

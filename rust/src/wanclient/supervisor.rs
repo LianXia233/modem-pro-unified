@@ -86,13 +86,17 @@ pub fn udhcpc_argv(p: &Params) -> Vec<String> {
 
 /// odhcp6c 的命令行（`-P0` 在附加参数之后、网卡名之前，与旧 shim 一致）。
 ///
-/// `-P0` 表示「不请求前缀」。上层按 `reqprefix` 显式生成的 `-P<n>` 用户参数
-/// 必须优先：odhcp6c 后出现的 `-P0` 会把它覆盖掉，PD 就永远申请不到（C-09）。
+/// `-P0` 的语义是「**请求** IA_PD，但不给长度 hint」（官方 dhcpv6 的 auto
+/// 默认值），**不是**「不请求前缀」。真正的「不请求」是**一个 -P 都不给**：
+///
+/// - `params.pd == "no"`（proto handler 从 `reqprefix=no` 导出）→ 不追加任何 -P；
+/// - 有用户显式 `-P<n>` → 原样保留（后出现的 `-P0` 会覆盖它，C-09）；
+/// - 其余情况（auto/未设）→ 追加 `-P0`。
 pub fn odhcp6c_argv(p: &Params) -> Vec<String> {
     let mut args = vec!["-s".to_string(), p.v6_script_path()];
     let user_prefix = p.oopts.iter().any(|o| o.starts_with("-P"));
     args.extend(p.oopts.iter().cloned());
-    if !user_prefix {
+    if !user_prefix && p.pd != "no" {
         args.push("-P0".to_string());
     }
     args.push(p.iface.clone());
@@ -111,7 +115,9 @@ pub async fn run(params: Params) -> i32 {
 
     // 1) accept_ra 前置：必须在 odhcp6c 发第一个 RS 之前完成
     if params.fix_accept_ra {
-        super::sysctl::fix_accept_ra(&params.iface);
+        // 写 sysctl 是阻塞文件 IO：放进阻塞池，别卡这个 current_thread 运行时。
+        let iface = params.iface.clone();
+        let _ = tokio::task::spawn_blocking(move || super::sysctl::fix_accept_ra(&iface)).await;
     }
 
     log::line(&format!(
@@ -120,7 +126,12 @@ pub async fn run(params: Params) -> i32 {
     ));
 
     // 2) 清掉同接口的残留客户端（孤儿占着网卡会让新实例收不到 RA）
-    let stale = procscan::cleanup_stale(&params.interface);
+    let stale = {
+        let iface = params.interface.clone();
+        tokio::task::spawn_blocking(move || procscan::cleanup_stale(&iface))
+            .await
+            .unwrap_or(0)
+    };
     if stale > 0 {
         log::line(&format!(
             "mp-client: 清掉 {stale} 个残留客户端（避免孤儿占着 {}）",
@@ -132,7 +143,13 @@ pub async fn run(params: Params) -> i32 {
 
     // 3) 生成带 proto_set_keep 的上报脚本
     let v4 = sup.params().v4_script_path();
-    if let Err(e) = script::generate(V4_SRC, Path::new(&v4)) {
+    let gen4 = {
+        let out = v4.clone();
+        tokio::task::spawn_blocking(move || script::generate(V4_SRC, Path::new(&out)))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    };
+    if let Err(e) = gen4 {
         log::line(&format!("mp-client: 生成 v4 上报脚本失败（{e}）"));
         sup.cleanup().await;
         return 1;
@@ -140,12 +157,18 @@ pub async fn run(params: Params) -> i32 {
 
     let v6 = sup.params().v6_script_path();
     if sup.params().no_v6 {
-        let _ = std::fs::remove_file(&v6);
+        let out = v6.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(out)).await;
         log::line(&format!(
             "mp-client: {} 只跑 udhcpc（mp_no_v6=1，IPv6 由独立接口负责）",
             sup.params().interface
         ));
-    } else if let Err(e) = script::generate(V6_SRC, Path::new(&v6)) {
+    } else if let Err(e) = {
+        let out = v6.clone();
+        tokio::task::spawn_blocking(move || script::generate(V6_SRC, Path::new(&out)))
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    } {
         log::line(&format!("mp-client: 生成 v6 上报脚本失败（{e}）"));
         sup.cleanup().await;
         return 1;
@@ -167,10 +190,13 @@ pub async fn run(params: Params) -> i32 {
 
     let code = loop {
         tokio::select! {
-            _ = sig.recv() => {
-                log::line("mp-client: 收到退出信号，清理客户端");
-                break 0;
-            }
+            ev = sig.recv() => match ev {
+                super::signals::Event::Terminate => {
+                    log::line("mp-client: 收到退出信号，清理客户端");
+                    break 0;
+                }
+                super::signals::Event::Renew => sup.renew(),
+            },
             _ = ticker.tick() => {
                 if let Some(code) = sup.poll().await {
                     break code;
@@ -241,6 +267,37 @@ impl Supervisor {
                 log::line(&format!("mp-client: odhcp6c 拉起失败（{e}）"));
                 self.odhcp6c = None;
             }
+        }
+    }
+
+    /// netifd 的 renew：给 udhcpc 发 SIGUSR1 让它立刻续租。
+    ///
+    /// 只转给 udhcpc：odhcp6c 对 SIGUSR1 的处理随版本而异（有的版本默认动作
+    /// 是退出），误发会把 v6 客户端打死；v6 前缀本来就会随 RA 自动续期。
+    fn renew(&mut self) {
+        #[cfg(unix)]
+        {
+            let path = self.params().udhcpc_pidfile();
+            let pid = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            match pid {
+                Some(pid) if pid > 1 => {
+                    // SAFETY: kill(2) 只读 pid 参数；SIGUSR1 是 udhcpc 的续租信号。
+                    let rc = unsafe { libc::kill(pid, libc::SIGUSR1) };
+                    if rc == 0 {
+                        log::line(&format!("mp-client: 已通知 udhcpc 续租（pid {pid}）"));
+                    } else {
+                        log::line(&format!("mp-client: 通知 udhcpc 续租失败（pid {pid}）"));
+                    }
+                }
+                _ => log::line(&format!("mp-client: 续租请求被忽略（读不到 {path}）")),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self;
+            log::line("mp-client: 续租请求被忽略（当前平台不支持）");
         }
     }
 
@@ -322,16 +379,23 @@ impl Supervisor {
         tokio::time::sleep(Duration::from_secs(1)).await;
         self.signal_children(true);
 
-        let stale = procscan::cleanup_stale(&self.params.interface);
+        let iface = self.params.interface.clone();
+        let v4 = self.params.v4_script_path();
+        let v6 = self.params.v6_script_path();
+        let iface_name = self.params.iface.clone();
+        let (stale, _, _) = tokio::task::spawn_blocking(move || {
+            let n = procscan::cleanup_stale(&iface);
+            let _ = std::fs::remove_file(v4);
+            let _ = std::fs::remove_file(v6);
+            (n, (), ())
+        })
+        .await
+        .unwrap_or((0, (), ()));
         if stale > 0 {
             log::line(&format!(
-                "mp-client: 清掉 {stale} 个残留客户端（避免孤儿占着 {}）",
-                self.params.iface
+                "mp-client: 清掉 {stale} 个残留客户端（避免孤儿占着 {iface_name}）"
             ));
         }
-
-        let _ = std::fs::remove_file(self.params.v4_script_path());
-        let _ = std::fs::remove_file(self.params.v6_script_path());
     }
 
     fn signal_children(&mut self, hard: bool) {
@@ -380,6 +444,7 @@ mod tests {
             ],
             oopts: vec!["-t120".to_string()],
             no_v6,
+            pd: String::new(),
             fix_accept_ra: true,
         }
     }
@@ -438,6 +503,16 @@ mod tests {
         );
         // uopts 不应混进 odhcp6c 的参数里
         assert!(!odhcp6c_argv(&params(false)).contains(&"-B".to_string()));
+    }
+
+    #[test]
+    fn odhcp6c_respects_reqprefix_no() {
+        // reqprefix=no（LuCI 的 disabled）：一个 -P 都不能给。
+        // 旧实现会补 -P0，等于「照样请求 IA_PD」—— 用户的关闭选项完全失效。
+        let mut p = params(false);
+        p.pd = "no".to_string();
+        let args = odhcp6c_argv(&p);
+        assert!(!args.iter().any(|a| a.starts_with("-P")), "{args:?}");
     }
 
     #[test]

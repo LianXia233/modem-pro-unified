@@ -1070,14 +1070,39 @@ pub fn usb_netifs_for_port(port: &str) -> Vec<String> {
 }
 
 /// 把 `dir/net/*` 里的网卡名收进 `out`（目录不存在就是空操作）。
+///
+/// ## 必须下钻 QMAP mux 一层
+///
+/// QMI/QMAP 驱动的 sysfs 拓扑是 **嵌套** 的：
+///
+/// ```text
+/// <usb 接口>/net/wwan0            ← 父口，qmap_mode=1，但**没有 IP**
+/// <usb 接口>/net/wwan0/net/wwan0_1  ← 真正的 mux 数据口（QModem 的
+///                                      modem_netdev.sh 也是按这个层级识别的）
+/// ```
+///
+/// 旧实现只列 `net/` 的直接子项，于是候选里只有父口：UCI `device`、
+/// 拨号器 `-i`、地址/统计全落到父口，而 QMI 会话绑的是 mux `0x81` ——
+/// netifd 永远 NO-CARRIER，每 120s 拆建会话死循环。
 fn collect_net_names(dir: &std::path::Path, out: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir.join("net")) else {
+    let net = dir.join("net");
+    let Ok(entries) = std::fs::read_dir(&net) else {
         return;
     };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if !name.is_empty() {
-            out.push(name);
+        if name.is_empty() {
+            continue;
+        }
+        out.push(name.clone());
+        // QMAP mux：<dir>/net/<父口>/net/<mux>
+        if let Ok(children) = std::fs::read_dir(net.join(&name).join("net")) {
+            for child in children.flatten() {
+                let mux = child.file_name().to_string_lossy().to_string();
+                if !mux.is_empty() {
+                    out.push(mux);
+                }
+            }
         }
     }
 }

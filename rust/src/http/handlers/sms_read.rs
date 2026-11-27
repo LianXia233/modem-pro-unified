@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::{response, AppState};
@@ -11,6 +11,9 @@ use crate::http::{response, AppState};
 use super::modem_by_query;
 
 pub fn handle(req: Request, state: &AppState, query: &HashMap<String, String>) -> Result<()> {
+    if let Some(msg) = crate::http::smsauth::deny(state, query) {
+        return response::fail(req, -1, &msg);
+    }
     let Some(modem) = modem_by_query(state, query) else {
         return response::fail(req, -1, "modem not found");
     };

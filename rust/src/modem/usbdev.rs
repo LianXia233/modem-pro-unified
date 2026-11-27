@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 
+#[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 use super::sysfs;
 use super::vendor::Vendor;
 

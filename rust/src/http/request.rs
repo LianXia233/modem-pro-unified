@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use tiny_http::Request;
+use crate::http::Request;
 
 /// 取出不含 query 的路径。
 pub fn path_of(url: &str) -> String {

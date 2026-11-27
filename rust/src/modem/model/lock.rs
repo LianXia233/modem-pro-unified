@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::error::{msg, Result};
 use crate::modem::bands;
 
-use super::super::at::{csv, is_ok, Prio};
+use super::super::at::{csv, extract_field, is_ok, Prio};
 use super::super::vendor::Vendor;
 use super::modem::Modem;
 
@@ -272,7 +272,7 @@ impl Dialect {
         match (self, tech) {
             (Dialect::Qnw, "NR") => "AT+QNWLOCK=\"common/5g\"",
             (Dialect::Qnw, _) => "AT+QNWLOCK=\"common/4g\"",
-            (Dialect::Fibocom, _) => "AT+EMMCHLCK?",
+            (Dialect::Fibocom, _) => "AT+GTCELLLOCK?",
             (Dialect::Simcom, _) => "",
             // 锁小区状态与锁频段是同一条查询（operatetype 1/2 = 锁频点/锁小区）
             (Dialect::Tdtech, "NR") => "AT^NRFREQLOCK?",
@@ -604,10 +604,16 @@ impl Modem {
         }
         let resp = self.at_cmd_prio(Prio::Bulk, cmd);
         if d == Dialect::Fibocom {
-            // 广和通 MTK：`+EMMCHLCK: 0` = 未锁定；锁定态的字段位置由
-            // `AT+EMMCHLCK=?` 的 5 个参数组推断（末两组是 EARFCN / PCI 区间），
-            // **未在锁定态实测过**，所以 raw_value 始终保留整行供人工核对。
-            return parse_emmchlck(&resp, tech);
+            let v = parse_gtcelllock(&resp, tech);
+            if !v.raw_value.is_empty() {
+                return v;
+            }
+            // 老固件可能只认 EMMCHLCK：查询退一步，至少别显示「未锁定」。
+            let back = self.at_cmd_prio(Prio::Bulk, "AT+EMMCHLCK?");
+            return parse_emmchlck(&back, tech);
+        }
+        if d == Dialect::Tdtech {
+            return parse_tdfreqlock_cell(&resp, tech);
         }
         if let Some(mut v) = parse_qnwlock(&resp, d.cell_kind(tech)) {
             v.tech = tech.to_string();
@@ -830,60 +836,173 @@ impl Modem {
             .dialect
             .ok_or_else(|| msg("该厂商的固件不支持锁网指令"))?;
         let tech = normalize_cell_tech(tech)?;
-        if d == Dialect::Simcom {
-            return Err(msg("芯讯通方言没有可用的锁小区指令（未验证，拒绝盲写）"));
-        }
-        if d == Dialect::Fibocom {
-            // 解锁（=0）是参考实现明确写过的写法，可以做；锁定不行（参数含义未验证）。
+        if self.vendor() == Vendor::Unisoc {
+            // 展锐：只开放**解除**（AT+SPCELLLOCK=0,0,0 是实机验证过的清除形态）。
+            // 锁定四参数语义未取证，写错会把模组锁出服务（Go 同样拒绝）。
             if lock_type != 0 {
                 return Err(msg(
-                    "广和通 MTK 的 AT+EMMCHLCK 锁定参数含义未经验证（见 /api/lock/caps 的探测应答），拒绝盲写",
+                    "展锐的锁小区参数语义未取证（只支持解除）；可用「锁频段」或运营商的锁网业务",
                 ));
             }
             let resp = self.with_at_prio(Prio::Bulk, |p| {
-                p.command("AT+EMMCHLCK=0", Duration::from_secs(10))
+                p.command("AT+SPCELLLOCK=0,0,0", Duration::from_secs(10))
             })?;
             if !is_ok(&resp) {
                 return Err(msg(format!("下发失败：{}", resp.trim())));
             }
-            // 回读确认：未锁定回 `+EMMCHLCK: 0`
-            let back = parse_emmchlck(&self.at_cmd_prio(Prio::Bulk, "AT+EMMCHLCK?"), &tech);
-            if back.locked {
-                return Err(msg(format!(
-                    "已下发但回读仍为「{}」",
-                    if back.raw_value.is_empty() {
-                        "空".to_string()
-                    } else {
-                        back.raw_value
-                    }
-                )));
-            }
             return Ok(self.lock_status(true));
         }
-        if d == Dialect::Tdtech {
-            // 锁小区/锁频点（operatetype 1/2）必须带 <band>（手册 §13.12 语法），
-            // 而 UI 接口只有 earfcn/pci —— band 要先从当前小区（^MONSC）查。
-            // 语法本身明确，但参数组合没有实机样例，按「未验证拒绝盲写」的口径来。
-            if lock_type != 0 {
-                return Err(msg(
-                    "鼎桥的锁频点/锁小区（^LTEFREQLOCK=<operatetype>…）必须带 <band> 参数，                     该组合暂未验证（band 需从 ^MONSC 当前小区取）。解除锁定（=0）可直接下发，                     频段锁在「锁频段」页操作。",
-                ));
-            }
-            // 解锁：=0 同时解除 Band/频点/小区（手册：0=关闭锁功能）
-            let cmd = format!(
-                "{0}=0",
-                if tech == "NR" {
-                    "AT^NRFREQLOCK"
-                } else {
-                    "AT^LTEFREQLOCK"
+        if d == Dialect::Simcom {
+            // 依据 Go module/simcom/lock.go:CommandLockCell：
+            //   LTE: AT+CCELLCFG=1,<pci>,<freq>;+CNMP=38（必须带 PCI，没有仅频点档）
+            //   NR : AT+C5GCELLCFG="pci",<pci>,<freq>,<scs>,<band>;+CNMP=71
+            //   解锁：AT+CCELLCFG=0 / AT+C5GCELLCFG="unlock"
+            let cmd = if tech == "NR" {
+                match lock_type {
+                    0 => "AT+C5GCELLCFG=\"unlock\"".to_string(),
+                    1 => {
+                        if earfcn <= 0 {
+                            return Err(msg("ARFCN 必须为正数"));
+                        }
+                        format!(
+                            "AT+C5GCELLCFG=\"arfcn\",1,{}:{};+CNMP=71",
+                            scs_index(scs),
+                            earfcn
+                        )
+                    }
+                    2 => {
+                        if earfcn <= 0 || pcid <= 0 {
+                            return Err(msg("锁小区需要同时给 ARFCN 与 PCI"));
+                        }
+                        let band = band
+                            .filter(|b| *b > 0)
+                            .or_else(|| cached_serving_band(self, "NR"))
+                            .ok_or_else(|| msg("锁 NR 小区需要 band（先从小区扫描取）"))?;
+                        format!(
+                            "AT+C5GCELLCFG=\"pci\",{pcid},{earfcn},{},{band};+CNMP=71",
+                            scs_index(scs)
+                        )
+                    }
+                    _ => return Err(msg("lock_type 只认 0 / 1 / 2")),
                 }
-            );
+            } else {
+                match lock_type {
+                    0 => "AT+CCELLCFG=0".to_string(),
+                    1 => {
+                        return Err(msg(
+                            "芯讯通 LTE 的 CCELLCFG 必须带 PCI，没有「仅频点」档位",
+                        ))
+                    }
+                    2 => {
+                        if earfcn <= 0 || pcid <= 0 {
+                            return Err(msg("锁小区需要同时给 EARFCN 与 PCI"));
+                        }
+                        format!("AT+CCELLCFG=1,{pcid},{earfcn};+CNMP=38")
+                    }
+                    _ => return Err(msg("lock_type 只认 0 / 1 / 2")),
+                }
+            };
             let resp =
                 self.with_at_prio(Prio::Bulk, |p| p.command(&cmd, Duration::from_secs(10)))?;
             if !is_ok(&resp) {
                 return Err(msg(format!("下发失败：{}", resp.trim())));
             }
+            return Ok(self.lock_status(true));
+        }
+        if d == Dialect::Fibocom {
+            // 依据 Go module/fibocom/lock.go:CommandLockCell 与 QModem
+            // vendor/fibocom.sh（实机验证）：
+            //   AT+GTCELLLOCK=<1 锁/0 解>,<cell_type 1=NR/0=LTE>,<1 仅频点/0 频点+PCI>,
+            //                  <arfcn>[,<pci>[,<scs>,<nr_band>]]
+            // 旧实现只用 AT+EMMCHLCK；若固件实际认 GTCELLLOCK，解锁会静默无效。
+            let cmd = match lock_type {
+                0 => "AT+GTCELLLOCK=0".to_string(),
+                // API：1=频点+PCI（设备侧 lock_type=0），2=仅频点（设备侧 1）
+                1 => {
+                    if earfcn <= 0 || pcid <= 0 {
+                        return Err(msg("锁小区需要同时给 ARFCN 与 PCI"));
+                    }
+                    let cell_type = if tech == "NR" { 1 } else { 0 };
+                    if tech == "NR" {
+                        let band = band
+                            .filter(|b| *b > 0)
+                            .or_else(|| cached_serving_band(self, "NR"))
+                            .ok_or_else(|| msg("锁 NR 小区需要 band（先从小区扫描取）"))?;
+                        format!(
+                            "AT+GTCELLLOCK=1,{cell_type},0,{earfcn},{pcid},{},{band}",
+                            scs_index(scs)
+                        )
+                    } else {
+                        format!("AT+GTCELLLOCK=1,{cell_type},0,{earfcn},{pcid}")
+                    }
+                }
+                2 => {
+                    if earfcn <= 0 {
+                        return Err(msg("ARFCN 必须为正数"));
+                    }
+                    let cell_type = if tech == "NR" { 1 } else { 0 };
+                    format!("AT+GTCELLLOCK=1,{cell_type},1,{earfcn}")
+                }
+                _ => return Err(msg("lock_type 只认 0 / 1 / 2")),
+            };
+            let resp =
+                self.with_at_prio(Prio::Bulk, |p| p.command(&cmd, Duration::from_secs(10)))?;
+            if !is_ok(&resp) {
+                return Err(msg(format!("下发失败：{}", resp.trim())));
+            }
+            return Ok(self.lock_status(true));
+        }
+        if d == Dialect::Tdtech {
+            // 手册 V200R001C20 §13.12/13.13（2026-09-30 实机核对过）：
+            //   LTE: ^LTEFREQLOCK=2,0,1,"<band>","<arfcn>","<pci>"
+            //        ^LTEFREQLOCK=1,0,1,"<band>","<arfcn>"
+            //   NR : ^NRFREQLOCK=2,0,1,"<band>","<arfcn>","<scs>","<pci>"
+            //        ^NRFREQLOCK=1,0,1,"<band>","<arfcn>","<scs>"
+            // forbidFlag=0 用于锁频点/小区，锁 Band 才用 1。
+            let base = if tech == "NR" {
+                "AT^NRFREQLOCK"
+            } else {
+                "AT^LTEFREQLOCK"
+            };
+            let cmd = if lock_type == 0 {
+                format!("{base}=0")
+            } else {
+                if earfcn <= 0 {
+                    return Err(msg("EARFCN/ARFCN 必须为正数"));
+                }
+                let band = band
+                    .filter(|b| *b > 0)
+                    .or_else(|| cached_serving_band(self, &tech))
+                    .ok_or_else(|| msg("锁频点/小区需要 band（先从小区扫描取）"))?;
+                if lock_type == 1 {
+                    if pcid <= 0 {
+                        return Err(msg("锁小区需要同时给 PCI"));
+                    }
+                    if tech == "NR" {
+                        format!(
+                            "{base}=2,0,1,\"{band}\",\"{earfcn}\",\"{}\",\"{pcid}\"",
+                            scs_index(scs)
+                        )
+                    } else {
+                        format!("{base}=2,0,1,\"{band}\",\"{earfcn}\",\"{pcid}\"")
+                    }
+                } else if tech == "NR" {
+                    format!(
+                        "{base}=1,0,1,\"{band}\",\"{earfcn}\",\"{}\"",
+                        scs_index(scs)
+                    )
+                } else {
+                    format!("{base}=1,0,1,\"{band}\",\"{earfcn}\"")
+                }
+            };
+            // 手册备注：切一次飞行模式才生效（首尾 best-effort，中间失败要拉回在线）
+            let _ = self.at_cmd_prio(Prio::Bulk, "AT+CFUN=0");
+            let resp =
+                self.with_at_prio(Prio::Bulk, |p| p.command(&cmd, Duration::from_secs(10)))?;
             let _ = self.at_cmd_prio(Prio::Bulk, "AT+CFUN=1");
+            if !is_ok(&resp) {
+                return Err(msg(format!("下发失败：{}", resp.trim())));
+            }
             return Ok(self.lock_status(true));
         }
         let kind = d.cell_kind(&tech);
@@ -970,10 +1089,32 @@ impl Modem {
             .lock_dialect()
             .dialect
             .ok_or_else(|| msg("该厂商的固件不支持锁网指令"))?;
+        if self.vendor() == Vendor::Unisoc {
+            // 展锐只有「解除锁小区」是取证过的；频段锁没有可写的全量频段
+            // （AT^SYSCFGEX 第二字段写坏会让模组搜不到网），这里只清小区锁。
+            let resp = self.at_cmd_prio(Prio::Bulk, "AT+SPCELLLOCK=0,0,0");
+            if !is_ok(&resp) {
+                log::warn!("展锐解除小区锁失败：{}", resp.trim());
+            }
+            return Ok(self.lock_status(true));
+        }
         if d == Dialect::Simcom {
-            return Err(msg(
-                "芯讯通方言的解锁写法未经验证，拒绝盲写（可逐技术域解除频段）",
-            ));
+            // 依据 Go module/simcom/lock.go：`AT+CSYSSEL` 是全制式恢复默认频段；
+            // 小区锁分别用 CCELLCFG=0（LTE）/ C5GCELLCFG="unlock"（NR）。
+            // 旧实现直接拒绝，等于「用户锁了芯讯通就再也解不开」。
+            let bands = self.at_cmd_prio(Prio::Bulk, "AT+CSYSSEL");
+            if !is_ok(&bands) {
+                log::warn!("芯讯通解除频段锁失败：{}", bands.trim());
+            }
+            let lte = self.at_cmd_prio(Prio::Bulk, "AT+CCELLCFG=0");
+            if !is_ok(&lte) {
+                log::debug!("芯讯通解除 LTE 小区锁失败：{}", lte.trim());
+            }
+            let nr = self.at_cmd_prio(Prio::Bulk, "AT+C5GCELLCFG=\"unlock\"");
+            if !is_ok(&nr) {
+                log::debug!("芯讯通解除 NR 小区锁失败：{}", nr.trim());
+            }
+            return Ok(self.lock_status(true));
         }
         let techs: &[&str] = if d.nsa_independent() {
             &["LTE", "NR", "NRNSA"]
@@ -1047,6 +1188,19 @@ fn normalize_tech(tech: &str, d: Dialect) -> Result<String> {
 }
 
 /// 归一化小区锁定的技术域（只有 LTE / NR）。
+/// SCS 归一成索引（0=15k、1=30k、2=60k、3=120k、4=240k）。
+///
+/// 芯讯通/广和通/鼎桥的私有锁小区语法收的都是**索引**；接口传的是 kHz 值。
+fn scs_index(scs: Option<i32>) -> i32 {
+    match scs.unwrap_or(15) {
+        30 => 1,
+        60 => 2,
+        120 => 3,
+        240 => 4,
+        _ => 0,
+    }
+}
+
 fn normalize_cell_tech(tech: &str) -> Result<String> {
     match tech.trim().to_ascii_uppercase().as_str() {
         "LTE" => Ok("LTE".to_string()),
@@ -1253,6 +1407,84 @@ fn parse_gtact_supported(resp: &str) -> (Vec<i32>, Vec<i32>) {
     (lte, nr)
 }
 
+/// 解鼎桥 `^LTEFREQLOCK?` / `^NRFREQLOCK?` 的**锁小区**状态。
+///
+/// 回显三段式：`^LTEFREQLOCK: <operatetype>` + 数据行 `band,arfcn[,scs][,pci]`。
+/// operatetype：1=锁频点（API 2）、2=锁小区（API 1）；0=关、3=锁 Band（不算小区锁）。
+fn parse_tdfreqlock_cell(resp: &str, tech: &str) -> CellLock {
+    let mut cl = CellLock {
+        tech: tech.to_string(),
+        raw_value: resp.trim().to_string(),
+        ..Default::default()
+    };
+    let mut op = -1;
+    let mut data: Vec<i32> = Vec::new();
+    for line in resp.lines() {
+        let line = line.trim();
+        let rest = line
+            .strip_prefix("^LTEFREQLOCK:")
+            .or_else(|| line.strip_prefix("^NRFREQLOCK:"));
+        if let Some(rest) = rest {
+            if let Ok(n) = rest.trim().parse::<i32>() {
+                op = n;
+            } else {
+                data = rest
+                    .split(',')
+                    .filter_map(|s| s.trim().trim_matches('"').parse::<i32>().ok())
+                    .collect();
+            }
+            continue;
+        }
+        if op >= 0 && !line.is_empty() && !line.eq_ignore_ascii_case("OK") {
+            let f: Vec<i32> = line
+                .split(',')
+                .filter_map(|s| s.trim().trim_matches('"').parse::<i32>().ok())
+                .collect();
+            if !f.is_empty() {
+                data = f;
+            }
+        }
+    }
+    if op != 1 && op != 2 {
+        return cl;
+    }
+    cl.locked = true;
+    cl.lock_type = if op == 2 { 1 } else { 2 };
+    cl.earfcn = data.get(1).copied().unwrap_or(0);
+    if op == 2 {
+        cl.pcid = data.last().copied().unwrap_or(0);
+    }
+    cl
+}
+
+/// 解 `AT+GTCELLLOCK?` 回显 → 小区锁定状态。
+///
+/// 回显：`+GTCELLLOCK: <status>,<cell_type>,<lock_type>,<arfcn>[,<pci>[,<scs>,<band>]]`
+/// 其中设备侧 `<lock_type>`：0 = 频点+PCI、1 = 仅频点（与 API 的 1/2 相反）。
+fn parse_gtcelllock(resp: &str, tech: &str) -> CellLock {
+    let mut cl = CellLock {
+        tech: tech.to_string(),
+        ..Default::default()
+    };
+    let Some(field) = extract_field(resp, "+GTCELLLOCK") else {
+        return cl;
+    };
+    let f = csv(&field);
+    if f.len() < 4 {
+        return cl;
+    }
+    cl.raw_value = f.join(",");
+    if f[0].trim() == "0" {
+        return cl;
+    }
+    cl.locked = true;
+    // 设备侧 1 = 仅频点 → API 2；0 = 频点+PCI → API 1
+    cl.lock_type = if f[2].trim() == "1" { 2 } else { 1 };
+    cl.earfcn = f[3].trim().parse().unwrap_or(0);
+    cl.pcid = f.get(4).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    cl
+}
+
 /// 解 `AT+EMMCHLCK?` 回显 → 小区锁定状态。
 ///
 /// 实机未锁定时：`+EMMCHLCK: 0`。锁定态的字段位置由 `AT+EMMCHLCK=?` 的
@@ -1288,8 +1520,10 @@ fn parse_emmchlck(resp: &str, tech: &str) -> CellLock {
 
 fn join_bands(d: Dialect, bands: &[i32]) -> String {
     let sep = match d {
-        Dialect::Qnw => ":",
-        Dialect::Simcom | Dialect::Fibocom | Dialect::Tdtech => ",",
+        // 移远 QNWPREFCFG / 芯讯通 CSYSSEL 的频段列表都用冒号
+        // （Go 参考 module/common/band.go；芯讯通手册 `AT+CSYSSEL="lte_band",1:3:5`）。
+        Dialect::Qnw | Dialect::Simcom => ":",
+        Dialect::Fibocom | Dialect::Tdtech => ",",
     };
     bands
         .iter()
@@ -1369,7 +1603,9 @@ impl Modem {
             "NR" | "NRNSA" => "AT^NRFREQLOCK",
             _ => "AT^LTEFREQLOCK",
         };
-        // 目标值：解锁 = operatetype 0；锁定 = 3,0,<num>,<band>…（forbidFlag 取 0）
+        // 目标值：解锁 = operatetype 0；锁定 = 3,1,<num>,<band>…
+        // forbidFlag（第 2 参）对「锁 Band」必须为 1：0 = 不允许重选/切换
+        // （只用于锁频点/小区），锁频段时会钉死在单一小区，移动/信号变化即掉网。
         let arg = if unlock {
             "=0".to_string()
         } else {
@@ -1385,7 +1621,7 @@ impl Modem {
                 return Err(msg("要么勾几个频段，要么显式解除锁定"));
             }
             format!(
-                "=3,0,{},{}",
+                "=3,1,{},{}",
                 v.len(),
                 v.iter()
                     .map(|b| b.to_string())
@@ -1657,7 +1893,8 @@ mod tests {
         band_lock_restricted, band_value, gtact_family, gtact_lte_code, gtact_nr_code,
         gtact_nr_decode, gtact_rat_label, join_bands, normalize_cell_tech, normalize_tech,
         parse_band_list, parse_emmchlck, parse_gtact_read, parse_gtact_supported,
-        parse_prefcfg_value, parse_qnwlock, Dialect,
+        parse_gtcelllock, parse_prefcfg_value, parse_qnwlock, parse_tdfreqlock_cell, scs_index,
+        Dialect,
     };
 
     // ---------- 广和通 MTK：AT+GTACT ----------
@@ -1837,8 +2074,8 @@ mod tests {
     fn band_value_sorted_deduped_and_separated() {
         // QNW 冒号分隔、排序去重
         assert_eq!(band_value(Dialect::Qnw, &[8, 3, 3, 1]).unwrap(), "1:3:8");
-        // 芯讯通逗号分隔
-        assert_eq!(band_value(Dialect::Simcom, &[8, 3]).unwrap(), "3,8");
+        // 芯讯通也是冒号分隔（手册 `AT+CSYSSEL="lte_band",1:3:5`）
+        assert_eq!(band_value(Dialect::Simcom, &[8, 3]).unwrap(), "3:8");
         // 空 / 全非法一律拒绝（不能下发空值）
         assert!(band_value(Dialect::Qnw, &[]).is_err());
         assert!(band_value(Dialect::Qnw, &[0, -1]).is_err());
@@ -1923,5 +2160,57 @@ mod tests {
         assert!(zero_pci.locked);
         assert_eq!(zero_pci.pcid, 0);
         assert_eq!(zero_pci.earfcn, 628032);
+    }
+
+    #[test]
+    fn scs_index_maps_khz_to_device_index() {
+        assert_eq!(scs_index(Some(15)), 0);
+        assert_eq!(scs_index(Some(30)), 1);
+        assert_eq!(scs_index(Some(60)), 2);
+        assert_eq!(scs_index(Some(120)), 3);
+        assert_eq!(scs_index(Some(240)), 4);
+        assert_eq!(scs_index(None), 0);
+        assert_eq!(scs_index(Some(999)), 0);
+    }
+
+    #[test]
+    fn gtcelllock_query_maps_device_semantics_to_api() {
+        let c = parse_gtcelllock("+GTCELLLOCK: 1,1,0,627264,521,2,78\r\nOK", "NR");
+        assert!(c.locked);
+        assert_eq!(c.lock_type, 1);
+        assert_eq!(c.earfcn, 627264);
+        assert_eq!(c.pcid, 521);
+
+        let c = parse_gtcelllock("+GTCELLLOCK: 1,0,1,1650\r\nOK", "LTE");
+        assert!(c.locked);
+        assert_eq!(c.lock_type, 2);
+        assert_eq!(c.earfcn, 1650);
+
+        let c = parse_gtcelllock("+GTCELLLOCK: 0\r\nOK", "LTE");
+        assert!(!c.locked);
+
+        let c = parse_gtcelllock("ERROR", "LTE");
+        assert!(!c.locked);
+        assert!(c.raw_value.is_empty());
+    }
+
+    #[test]
+    fn tdfreqlock_cell_query() {
+        let nr = "^NRFREQLOCK: 2\r\n78,627264,1,277\r\nOK";
+        let c = parse_tdfreqlock_cell(nr, "NR");
+        assert!(c.locked);
+        assert_eq!(c.lock_type, 1, "operatetype 2 = 锁小区 → API 1");
+        assert_eq!(c.earfcn, 627264);
+        assert_eq!(c.pcid, 277);
+
+        let lte = "^LTEFREQLOCK: 1\r\n3,1650\r\nOK";
+        let c = parse_tdfreqlock_cell(lte, "LTE");
+        assert!(c.locked);
+        assert_eq!(c.lock_type, 2, "operatetype 1 = 锁频点 → API 2");
+        assert_eq!(c.earfcn, 1650);
+        assert_eq!(c.pcid, 0);
+
+        let band = "^LTEFREQLOCK: 3\r\n1,3,8\r\nOK";
+        assert!(!parse_tdfreqlock_cell(band, "LTE").locked);
     }
 }

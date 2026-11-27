@@ -100,11 +100,9 @@ impl Modem {
             .as_deref()
             .and_then(parse_imsi);
         let (sim_state, sim_present) = self.query_cpin();
-        let number = self
-            .query_first(&["AT+CNUM"])
-            .as_deref()
-            .and_then(parse_cnum)
-            .map(|n| (n, "cnum".to_string()));
+        // 本机号码三级回退：CNUM → 电话本 "ON" 存储区 → 直读 EF_MSISDN。
+        // 大量数据卡的 `+CNUM` 是空的（号码只在卡上或运营商侧）。
+        let number = self.query_own_number();
 
         // 只读 IMEI：概览页的硬件参数卡片要显示它（写入相关语义仍归 `/api/imei`）
         let imei = self.imei();
@@ -273,6 +271,168 @@ pub fn parse_imsi(resp: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 本机号码查询的三级回退（依据 Go `module/kernel/sim.go:queryOwnNumber`）：
+///
+/// 1. `AT+CNUM`（最快，但很多卡为空）；
+/// 2. 电话本的 "ON" 存储区：`AT+CPBS="ON"` + `AT+CPBR=1,2`，读完恢复原存储区；
+/// 3. 直读卡上 EF_MSISDN：`AT+CRSM=192,…`（SELECT）+ `AT+CRSM=176,…`（READ）。
+///
+/// 第 3 步失败一次就把 `own_num_crsm_off` 置位，后续刷新不再重复发 APDU
+/// （文件级不可用是卡/固件属性，重试不会变）。
+impl super::modem::Modem {
+    pub(super) fn query_own_number(&self) -> Option<(String, String)> {
+        if let Some(resp) = self.query_first(&["AT+CNUM"]) {
+            if let Some(n) = parse_cnum(&resp) {
+                return Some((n, "cnum".to_string()));
+            }
+        }
+        if self
+            .own_num_crsm_off
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        // ② 电话本 "ON" 存储区
+        let prev = self
+            .query_first(&["AT+CPBS?"])
+            .as_deref()
+            .and_then(parse_cpbs_storage);
+        let set = self.at_cmd_prio(Prio::Data, r#"AT+CPBS="ON""#);
+        if is_ok(&set) {
+            let resp = self.at_cmd_prio(Prio::Data, "AT+CPBR=1,2");
+            let found = parse_cpbr_number(&resp);
+            // 恢复原存储区：不恢复会影响后续电话本操作（Go 同样处理）
+            if let Some(p) = prev.filter(|p| !p.is_empty() && p != "ON") {
+                let _ = self.at_cmd_prio(Prio::Data, &format!("AT+CPBS=\"{p}\""));
+            }
+            if let Some(n) = found {
+                return Some((n, "phonebook".to_string()));
+            }
+        }
+        // ③ 直读 EF_MSISDN（0x6F40 = 28480；先 SELECT 再 READ）
+        let sel = self.at_cmd_prio(Prio::Bulk, r#"AT+CRSM=192,28480,0,0,15,"3F007FFF""#);
+        if !crsm_ok(&sel) {
+            self.own_num_crsm_off
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let resp = self.at_cmd_prio(Prio::Bulk, "AT+CRSM=176,28480,0,0,15");
+        match parse_ef_msisdn(&resp) {
+            Some(n) => Some((n, "crsm".to_string())),
+            None => {
+                self.own_num_crsm_off
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+/// `+CPBS: "SM",3,20` → `SM`。
+pub fn parse_cpbs_storage(resp: &str) -> Option<String> {
+    let field = extract_field(resp, "+CPBS")?;
+    csv(&field)
+        .into_iter()
+        .next()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// `+CPBR: 1,"+8613800000000",145,"name"` → 号码（第一行有号码即可）。
+pub fn parse_cpbr_number(resp: &str) -> Option<String> {
+    for line in resp.lines() {
+        let Some(pos) = line.find("+CPBR:") else {
+            continue;
+        };
+        let f = csv(&line[pos + "+CPBR:".len()..]);
+        if let Some(n) = f.get(1) {
+            let n = n.trim();
+            if !n.is_empty() && n.chars().any(|c| c.is_ascii_digit()) {
+                return Some(n.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// `+CRSM: <sw1>,<sw2>[,"<hex>"]` 是否为成功状态。
+fn crsm_ok(resp: &str) -> bool {
+    let Some(field) = extract_field(resp, "+CRSM") else {
+        return false;
+    };
+    let f = csv(&field);
+    let sw1 = f.first().and_then(|s| s.trim().parse::<u16>().ok());
+    let sw2 = f.get(1).and_then(|s| s.trim().parse::<u16>().ok());
+    matches!(
+        (sw1, sw2),
+        (Some(0x90), Some(0x00)) | (Some(0x91), _) | (Some(0x9F), _)
+    )
+}
+
+/// 解析 `AT+CRSM=176,…` 读回的 EF_MSISDN 内容并解码成号码。
+pub fn parse_ef_msisdn(resp: &str) -> Option<String> {
+    if !crsm_ok(resp) {
+        return None;
+    }
+    let field = extract_field(resp, "+CRSM")?;
+    let f = csv(&field);
+    if f.len() < 3 {
+        return None;
+    }
+    decode_ef_msisdn_hex(&f[2])
+}
+
+/// EF_MSISDN 透明文件：`<alpha_len><alpha><num_len><TON><NPI><BCD…>`。
+pub fn decode_ef_msisdn_hex(hex: &str) -> Option<String> {
+    let hex = hex.trim().trim_matches('"');
+    if hex.len() < 8 || hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(hex.len() / 2);
+    let b = hex.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)?;
+        let lo = (b[i + 1] as char).to_digit(16)?;
+        raw.push(((hi << 4) | lo) as u8);
+    }
+    let alpha_len = *raw.first()? as usize;
+    let off = 1 + alpha_len;
+    if off + 2 >= raw.len() {
+        return None;
+    }
+    let num_len = raw[off] as usize;
+    if num_len < 3 {
+        return None;
+    }
+    let ton = raw[off + 1];
+    let end = (off + 1 + num_len).min(raw.len());
+    let digits = bcd_digits(&raw[off + 3..end]);
+    if digits.chars().filter(|c| c.is_ascii_digit()).count() < 5 {
+        return None;
+    }
+    if ton & 0x70 == 0x10 {
+        Some(format!("+{digits}"))
+    } else {
+        Some(digits)
+    }
+}
+
+/// BCD 半字节 → 数字串（低半字节在前，`0xF` 填充跳过；出现非数字即停）。
+fn bcd_digits(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for b in bytes {
+        for nib in [b & 0x0f, b >> 4] {
+            if nib == 0x0f {
+                continue;
+            }
+            if nib > 9 {
+                return s;
+            }
+            s.push(char::from(b'0' + nib));
+        }
+    }
+    s
 }
 
 /// `+CNUM: "line","+86138…",145` → 号码。

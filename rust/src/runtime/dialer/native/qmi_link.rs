@@ -315,7 +315,13 @@ impl QmiLink {
         let payload = self.read_response(service, qmi::WDS_GET_PKT_STATUS, tid, deadline)?;
         qmi::result(&payload)
             .map_err(|(r, e)| format!("Get Pkt Status 失败 result={r} error={e}"))?;
-        Ok(qmi::parse_pkt_status(&payload) == Some(2))
+        // 部分固件 result=0 却**不回**连接状态 TLV。缺 TLV 是「未知」而不是
+        // 「已断开」：当 false 会让 supervisor 每轮拆掉健康呼叫，形成 15s 一次
+        // 的拆建抖动。返回 Err 让 `alive()` 归为 None（传输/未知，不拆会话）。
+        match qmi::parse_pkt_status(&payload) {
+            Some(state) => Ok(state == 2),
+            None => Err("Get Pkt Status 应答缺少连接状态 TLV".to_string()),
+        }
     }
 }
 
@@ -590,7 +596,13 @@ impl QmiSession {
             // 子网掩码来自 Get Runtime Settings TLV 0x21：raw_ip 网卡要靠它
             // 配 static（硬编码 /24 在 /30、/32 的点对点地址上会写出错路由，C-11）。
             "netmask": self.settings.subnet.map(|m| m.to_string()),
-            "dns": self.settings.dns.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+            "dns": self
+                .settings
+                .dns
+                .iter()
+                .map(|ip| ip.to_string())
+                .chain(self.settings.dns6.iter().map(|ip| ip.to_string()))
+                .collect::<Vec<_>>(),
             "modem_ipv6": self.settings.ipv6.map(|(ip, p)| format!("{ip}/{p}")),
             "qmap": self.qmap.map(|q| serde_json::json!({
                 "mux_id": q.mux_id,

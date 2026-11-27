@@ -174,6 +174,39 @@ fn skip_run(t: &Task, phase: &str, reason: &str) -> Run {
 ///
 /// 多个动作是**依次下发**的：一个动作失败不影响后面的（例如固件不支持锁频段，
 /// 但飞行模式那一步仍然要执行），最终结果里会写清成功几个、哪个失败。
+/// 同时在跑的「定时动作」上限（按 `(任务 id, 阶段)` 去重）。
+///
+/// `tick()`（后台周期）与 `run_now()`（页面「立即执行」）来自不同线程，
+/// 只靠 AT 锁只能串行**单条命令**，不能串行「动作序列 + 槽位记账」——
+/// 两者撞车会把同一槽位记两次、锁频与解锁交叉插入。
+fn inflight_set() -> &'static std::sync::Mutex<std::collections::HashSet<(String, String)>> {
+    static SET: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    > = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn try_begin(task_id: &str, phase: &str) -> Option<InflightGuard> {
+    let key = (task_id.to_string(), phase.to_string());
+    let mut g = inflight_set().lock().unwrap_or_else(|e| e.into_inner());
+    if !g.insert(key.clone()) {
+        return None;
+    }
+    Some(InflightGuard { key })
+}
+
+struct InflightGuard {
+    key: (String, String),
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = inflight_set().lock() {
+            g.remove(&self.key);
+        }
+    }
+}
+
 fn run_phase(state: &AppState, modem: &Modem, t: &Task, phase: &str) -> Run {
     let actions = sched::actions_of(t, phase);
     let mut run = Run {
@@ -190,6 +223,10 @@ fn run_phase(state: &AppState, modem: &Modem, t: &Task, phase: &str) -> Run {
         run.msg = "该时间点没有动作（请重新编辑任务）".to_string();
         return run;
     }
+    let Some(_guard) = try_begin(&t.id, phase) else {
+        run.msg = "上一轮同类动作仍在执行，本轮跳过（不重复占串口）".to_string();
+        return run;
+    };
 
     let mut fails: Vec<String> = Vec::new();
     let mut done = 0;

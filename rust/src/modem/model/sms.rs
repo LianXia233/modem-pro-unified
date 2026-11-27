@@ -800,6 +800,105 @@ pub fn group_sms_concat(list: Vec<Sms>, concat: &HashMap<String, ConcatInfo>) ->
     out
 }
 
+/// 跨读取的长短信暂存器（最多保留 [`PartialStore::CAP`] 条未完成的长短信）。
+///
+/// ## 为什么需要它
+///
+/// `group_sms_concat` 只在**同一次 `AT+CMGL` 结果**里重组。网络侧分批投递、
+/// 或用户在两条之间点了刷新时，每一片都会被当成独立短信显示出来 ——
+/// 接收侧没有「上一次读到哪」的概念。
+///
+/// 这里按 `(号码, 引用号, 总段数)` 暂存已见分片：
+/// - 集齐 `1..=total` 才输出一条完整长短信（带 `parts`）；
+/// - 未集齐的**不输出**（半截正文比不显示更糟）；
+/// - 上限 16 条，超出淘汰最早的一条（防止恶意/异常引用号把内存撑大）。
+#[derive(Default)]
+pub struct PartialStore {
+    sets: Vec<(String, Sms)>,
+}
+
+impl PartialStore {
+    /// 同时暂存的长短信上限。
+    pub const CAP: usize = 16;
+
+    pub fn clear(&mut self) {
+        self.sets.clear();
+    }
+
+    /// 合并一批读到的短信；`concat` 来自 `read_concat_info` / PDU 解析。
+    pub fn merge(&mut self, list: Vec<Sms>, concat: &HashMap<String, ConcatInfo>) -> Vec<Sms> {
+        if concat.is_empty() {
+            return list;
+        }
+        let mut out: Vec<Sms> = Vec::with_capacity(list.len());
+        for s in list {
+            let Some(ci) = concat.get(&s.index).copied() else {
+                out.push(s);
+                continue;
+            };
+            if ci.total < 2 || ci.seq < 1 || ci.seq > ci.total {
+                out.push(s);
+                continue;
+            }
+            let base = format!("{}|{}|{}", s.number, ci.reference, ci.total);
+            // 同引用号可能撞号：段号已存在的组不能再塞
+            let mut idx = self
+                .sets
+                .iter()
+                .position(|(k, p)| k.starts_with(&base) && !p.parts.iter().any(|x| x.seq == ci.seq));
+            if idx.is_none() {
+                if self.sets.len() >= Self::CAP {
+                    self.sets.remove(0);
+                }
+                let mut parent = s.clone();
+                parent.part_ref = ci.reference;
+                parent.part_total = ci.total;
+                parent.part_seq = ci.seq;
+                parent.parts.clear();
+                let key = format!("{base}#{}", self.sets.len() + 1);
+                self.sets.push((key, parent));
+                idx = Some(self.sets.len() - 1);
+            }
+            let i = idx.expect("刚插入过");
+            {
+                let parent = &mut self.sets[i].1;
+                if !parent.parts.iter().any(|x| x.seq == ci.seq) {
+                    parent.parts.push(SmsPart {
+                        index: s.index.clone(),
+                        status: s.status.clone(),
+                        seq: ci.seq,
+                        timestamp: s.timestamp.clone(),
+                        content: s.content.clone(),
+                    });
+                }
+            }
+            let total = self.sets[i].1.part_total;
+            let complete = {
+                let seqs: HashSet<i32> = self.sets[i].1.parts.iter().map(|p| p.seq).collect();
+                (1..=total).all(|n| seqs.contains(&n))
+            };
+            if complete {
+                let (_, mut parent) = self.sets.remove(i);
+                finalize_group(&mut parent);
+                out.push(parent);
+            }
+        }
+        out
+    }
+}
+
+/// 把已集齐的分片收成一条父条目。
+fn finalize_group(item: &mut Sms) {
+    item.parts.sort_by_key(|p| p.seq);
+    item.content = item.parts.iter().map(|p| p.content.as_str()).collect();
+    if let Some(first) = item.parts.first().cloned() {
+        item.index = first.index;
+        item.status = first.status;
+        item.timestamp = first.timestamp;
+        item.part_seq = first.seq;
+    }
+}
+
 // ====================== 排序 / 未读统计 ======================
 
 /// 3GPP 时间戳 → 可比较整数（只取日期与时间，时区不参与比较）。
@@ -966,10 +1065,14 @@ impl super::Modem {
         // 号码里的 + 在 UCS2 下也要一起编码，所以只看有没有非 ASCII 字符
         let ucs2 = !content.is_ascii() || !phone.is_ascii();
         let parts = split_content(content, ucs2);
-        let mut note = None;
+        // 文本模式（`AT+CMGS="号码"` + 正文）**无法携带 UDH**：多条发出去就是
+        // 几条彼此独立的短信，接收端不会拼成一条。超长直接改走 PDU ——
+        // `build_submit_parts` 会按 8 位参考号生成带 UDH 的级联分片。
         if parts.len() > 1 {
-            note = Some(format!("内容超长，已分成 {} 条发出", parts.len()));
+            return self.send_sms_pdu(&phone, content, PduSubmitForm::TwoStep);
         }
+        // 走到这里一定只有一段（多段已在上面转 PDU），没有「已分 N 条」的提示。
+        let note: Option<String> = None;
 
         self.with_at_prio(Prio::Bulk, |p| {
             let t = self.cmd_timeout;
@@ -991,13 +1094,23 @@ impl super::Modem {
                 };
                 let body = if ucs2 { utf16_hex(part) } else { part.clone() };
                 p.write_raw(&format!("AT+CMGS=\"{addr}\"\r"))?;
-                let prompt = p.read_until_marker(">", t)?;
+                // 失败路径必须发 "\u{1b}" 复位：模组会停在「等短信正文」的半开状态，
+                // 下一条 AT 命令会被当成正文吞掉（PDU 路径已有同样处理）。
+                let prompt = match p.read_until_marker(">", t) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        let _ = p.write_raw("\u{1b}");
+                        return Err(e);
+                    }
+                };
                 if !prompt.contains('>') {
+                    let _ = p.write_raw("\u{1b}");
                     return Err(msg("模组没给出发送提示符（>），短信未发出"));
                 }
                 p.write_raw(&format!("{body}\u{1a}"))?;
                 let resp = p.read_response(SEND_TIMEOUT)?;
                 if !is_ok(&resp) {
+                    let _ = p.write_raw("\u{1b}");
                     return Err(msg(format!("模组拒绝发送：{}", resp.trim())));
                 }
             }
@@ -1090,9 +1203,13 @@ impl super::Modem {
         })
     }
 
-    /// 保证 `+CMTI` 上报开着（MT5700 掉电不保存，FM350 也按同一模式）。
+    /// 保证 `+CMTI` 上报开着（**所有厂商**；MT5700/FM350 只是掉电不保存的典型）。
     ///
-    /// 只对这两条支线下发；别的厂商不碰（用户可能自己配过 `AT+CNMI`）。
+    /// 只看「当前是否已按 `2,1,…` 上报」：已经是目标状态就立即标记完成，不重复写。
+    /// 旧实现只对 MT5700/FM350 arm —— 别的固件若默认 `0,0,0,0,0`（换固件/换卡常见），
+    /// 永远不会有 `+CMTI`，而读短信只由 `+CMTI`/页面/WS 触发，于是新短信既不进页面
+    /// 也不推微信，界面还没有任何异常提示。
+    ///
     /// 确认成功就永久不再发（`sms_urc_ready`）；没确认成也按
     /// [`SMS_URC_RETRY_GAP`] 限速，不会每拍都占串口。
     ///
@@ -1100,9 +1217,6 @@ impl super::Modem {
     /// 「没人开页面就没有 +CMTI，没有 +CMTI 就没人调 read_sms」是个死循环，
     /// MT5700 重启后 CNMI 回到默认值，新短信就再也推不动页面/微信。
     pub(crate) fn ensure_sms_urc(&self) {
-        if !(self.is_mt5700() || self.is_fibocom_mtk()) {
-            return;
-        }
         if self.sms_urc_ready.load(Ordering::Relaxed) {
             return;
         }
@@ -1119,7 +1233,10 @@ impl super::Modem {
                 // 有些固件不支持 2，此时仍是简短错误码，功能不受影响。
                 let _ = p.command("AT+CMEE=2", t);
                 let cur = p.command("AT+CNMI?", t).unwrap_or_default();
-                if cur.to_uppercase().contains("2,1,0,2") {
+                // 只要求「新短信 → +CMTI」这一项（第 1、2 个参数 = 2,1）；
+                // 后面各厂商默认不同，不去比较，避免把已可用的配置改坏。
+                let compact = cur.to_uppercase().replace(' ', "");
+                if compact.contains("+CNMI:2,1,") || compact.contains("+CNMI:2,1") {
                     return Ok(true);
                 }
                 match p.command("AT+CNMI=2,1,0,2,0", t) {
@@ -1320,21 +1437,47 @@ fn pdu_send_failure(index: usize, total: usize, resp: &str) -> String {
     )
 }
 
-/// 按单条容量切分正文（按**字符**切，超宽的 emoji 在 UCS2 里占两个单元也算两个字符）。
+/// 按单条容量切分正文。
+///
+/// ## 计费单位不是「字符」
+///
+/// - UCS2：一条 70 个 **UTF-16 单元**（`+CMGS` 的长度按 UCS2 字节数算 = 单元×2）。
+///   一个 emoji 是 1 个 `char`、却是 **2 个单元**；按 `chars()` 切 70 个 emoji
+///   实际发出 140 单元 / 280 字节，模组必然拒发或截断。也不能在代理对中间切。
+/// - GSM 7bit：一条 160 **septet**，`{ } [ ] \ | ^ ~ €` 这些扩展字符各占 2 个
+///   septet（`ESC` + 基字符），按字符数切同样会超。
+///
+/// 这里按真实计费单位累计；放不下就换下一段（不会把代理对切开，因为
+/// `chars()` 的每个元素就是一个完整码点，宽度按 `len_utf16()` 计）。
 pub fn split_content(content: &str, ucs2: bool) -> Vec<String> {
     let limit = if ucs2 { UCS2_LIMIT } else { ASCII_LIMIT };
-    let chars: Vec<char> = content.chars().collect();
-    if chars.is_empty() {
+    if content.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut start = 0usize;
-    while start < chars.len() {
-        let end = (start + limit).min(chars.len());
-        out.push(chars[start..end].iter().collect());
-        start = end;
+    let mut cur = String::new();
+    let mut units = 0usize;
+    for ch in content.chars() {
+        let w = if ucs2 { ch.len_utf16() } else { gsm7_units(ch) };
+        if units + w > limit && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            units = 0;
+        }
+        cur.push(ch);
+        units += w;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
     }
     out
+}
+
+/// 一个字符在 GSM 7bit 里的 septet 数（扩展表字符 = 2）。
+fn gsm7_units(ch: char) -> usize {
+    match ch {
+        '{' | '}' | '[' | ']' | '\\' | '|' | '^' | '~' | '€' => 2,
+        _ => 1,
+    }
 }
 
 /// 字符串 → UTF-16BE 十六进制（UCS2 模式下的地址与正文都要这么写）。
@@ -1473,7 +1616,8 @@ fn next_concat_reference() -> u8 {
     static NEXT: AtomicU8 = AtomicU8::new(1);
     let mut cur = NEXT.load(Ordering::Relaxed);
     loop {
-        let next = if cur >= 255 { 1 } else { cur + 1 };
+        // u8 的上界就是 255：`cur >= 255` 等价于 `cur == 255`（clippy 会提示）。
+        let next = if cur == u8::MAX { 1 } else { cur + 1 };
         match NEXT.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return cur,
             Err(actual) => cur = actual,
@@ -1869,7 +2013,7 @@ mod tests {
         assert_eq!(list[0].content, "你好");
         assert!(concat.is_empty());
         // 拼接表也不能被状态报告污染（它的 UDH 偏移和 DELIVER 不一样）
-        let resp2 = format!("+CMGL: 1,0,,25\r\n00020007916831081000F050\r\nOK\r\n");
+        let resp2 = "+CMGL: 1,0,,25\r\n00020007916831081000F050\r\nOK\r\n".to_string();
         assert!(parse_pdu_concat_list(&resp2).is_empty());
     }
 
@@ -2030,6 +2174,29 @@ mod tests {
     }
 
     #[test]
+    fn text_split_uses_utf16_units_not_chars() {
+        // 文本模式只负责「单条」；超出必须被识别成多段（调用方改走 PDU）。
+        // 40 个 emoji = 80 个 UTF-16 单元 > 70，按字符数会误判成一条。
+        let emo: String = "😀".repeat(40);
+        assert_eq!(split_content(&emo, true).len(), 2);
+
+        // 70 个 emoji = 140 单元 -> 两条，且切点不能落在代理对中间
+        let emo70: String = "😀".repeat(70);
+        let parts = split_content(&emo70, true);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].encode_utf16().count(), 70);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= 70));
+
+        // 中文 71 字 -> 2 段；70 字 -> 1 段
+        assert_eq!(split_content(&"中".repeat(70), true).len(), 1);
+        assert_eq!(split_content(&"中".repeat(71), true).len(), 2);
+
+        // GSM7 扩展字符占 2 septet：81 个 '€' 必须拆
+        assert_eq!(split_content(&"€".repeat(81), false).len(), 2);
+        assert_eq!(split_content(&"€".repeat(80), false).len(), 1);
+    }
+
+    #[test]
     fn split_cmgl_fields_keeps_quoted_commas() {
         let f = split_cmgl_fields("\"REC UNREAD\",\"+86,138\",,159");
         assert_eq!(f[0], "REC UNREAD");
@@ -2156,6 +2323,71 @@ mod tests {
             )
         );
         assert_eq!(time_key("nope"), None);
+    }
+
+    #[test]
+    fn partial_store_merges_across_reads() {
+        let mk = |index: &str, _seq: i32, content: &str| Sms {
+            index: index.into(),
+            status: "0".into(),
+            number: "10086".into(),
+            timestamp: "25/04/29,10:56:44+32".into(),
+            content: content.into(),
+            ..Default::default()
+        };
+        let ci = |seq: i32| ConcatInfo {
+            reference: 7,
+            total: 3,
+            seq,
+        };
+        let mut store = PartialStore::default();
+
+        // 第一次只到了第 1 段：不能输出（半截正文比不显示更糟）
+        let mut c1 = HashMap::new();
+        c1.insert("1".to_string(), ci(1));
+        let out = store.merge(vec![mk("1", 1, "AAA")], &c1);
+        assert!(out.is_empty(), "未集齐时不应输出: {out:?}");
+
+        // 第二次到了第 2、3 段：合并成一条，内容按序号拼接
+        let mut c2 = HashMap::new();
+        c2.insert("2".to_string(), ci(2));
+        c2.insert("3".to_string(), ci(3));
+        let out = store.merge(vec![mk("2", 2, "BBB"), mk("3", 3, "CCC")], &c2);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].content, "AAABBBCCC");
+        assert_eq!(out[0].parts.len(), 3);
+        assert_eq!(out[0].part_total, 3);
+        assert_eq!(out[0].index, "1", "父条目的存储位置取第一段");
+
+        // 暂存已清空：再来的同组必须重新集齐（concat 以**存储位置**为键）
+        let mut c4 = HashMap::new();
+        c4.insert("4".to_string(), ci(1));
+        let out = store.merge(vec![mk("4", 1, "X")], &c4);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn partial_store_is_bounded() {
+        let mut store = PartialStore::default();
+        let mk = |index: &str, _seq: i32, _reference: i32| Sms {
+            index: index.into(),
+            number: "10086".into(),
+            content: "x".into(),
+            ..Default::default()
+        };
+        for r in 0..(PartialStore::CAP as i32 + 5) {
+            let mut c = HashMap::new();
+            c.insert(
+                format!("{r}"),
+                ConcatInfo {
+                    reference: r,
+                    total: 2,
+                    seq: 1,
+                },
+            );
+            store.merge(vec![mk(&format!("{r}"), 1, r)], &c);
+        }
+        assert!(store.sets.len() <= PartialStore::CAP, "暂存必须有上界");
     }
 
     #[test]

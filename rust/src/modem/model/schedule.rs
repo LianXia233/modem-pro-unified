@@ -885,7 +885,9 @@ pub fn quota_key(m: &Modem) -> String {
 impl Modem {
     /// 串口此刻是否已打开。
     pub fn is_running(&self) -> bool {
-        self.at.lock().unwrap().is_some()
+        // 只读原子快照：绝不能在这里拿 `at` 锁 —— 一条扫网命令就能把
+        // 所有后台循环（每拍都会问一次）串行堵死。见 `Modem::at_open`。
+        self.at_open.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// IMEI（带进程内缓存）。
@@ -893,11 +895,19 @@ impl Modem {
     /// [`Self::imei`] 每次都发 AT；定时器的目标解析 / 视图组装会反复问同一台
     /// 模组，这里缓存一份（换口不换机器，IMEI 不变，无需失效）。
     pub fn imei_cached(&self) -> Option<String> {
-        let mut slot = self.imei_cache.lock().unwrap();
-        if slot.is_none() {
-            *slot = self.imei();
+        // 命中缓存直接返回；**未命中时先放锁再发 AT**。
+        //
+        // 旧实现持着 `imei_cache` 锁调 `self.imei()`（内部两条 AT、最长
+        // 2×cmd_timeout）。一旦任何 AT 闭包里再触碰这个缓存，就是 ABBA 死锁；
+        // 即使不发生，也让定时循环/HTTP 把缓存锁持住好几秒。
+        if let Some(v) = self.imei_cache.lock().unwrap().clone() {
+            return Some(v).filter(|s| !s.trim().is_empty());
         }
-        slot.clone().filter(|s| !s.trim().is_empty())
+        let fetched = self.imei()?;
+        if !fetched.trim().is_empty() {
+            *self.imei_cache.lock().unwrap() = Some(fetched.clone());
+        }
+        Some(fetched).filter(|s| !s.trim().is_empty())
     }
 
     /// 组网模式指令是否可用（30 秒 TTL 缓存：视图会对每个动作问一遍）。

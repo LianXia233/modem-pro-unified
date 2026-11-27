@@ -29,6 +29,8 @@ pub struct MbimLink {
     file: File,
     rx: Vec<u8>,
     tid: u32,
+    /// `COMMAND_DONE` 分片重组器（长 IP_CONFIGURATION 会被拆成多片）。
+    asm: mbim::Assembler,
 }
 
 impl MbimLink {
@@ -44,6 +46,7 @@ impl MbimLink {
             file,
             rx: Vec::new(),
             tid: 0,
+            asm: mbim::Assembler::new(),
         };
         let tid = link.next_tid();
         let frame = mbim::open(tid);
@@ -91,7 +94,7 @@ impl MbimLink {
         deadline: Instant,
     ) -> Result<Vec<u8>, String> {
         loop {
-            while let Some(m) = mbim::take(&mut self.rx) {
+            while let Some(m) = mbim::take_assembled(&mut self.rx, &mut self.asm) {
                 if m.kind == mbim::MSG_FUNCTION_ERROR || m.kind == mbim::MSG_HOST_ERROR {
                     let code = mbim::done_status(&m.body).unwrap_or(0);
                     return Err(format!(
@@ -130,9 +133,12 @@ impl MbimLink {
         timeout: Duration,
     ) -> Result<Vec<u8>, String> {
         let tid = self.next_tid();
-        let frame = mbim::command(tid, &mbim::UUID_BASIC_CONNECT, cid, kind, info);
+        // 按 OPEN 里声明的 MaxControlTransfer=4096 分片；info 放得下时仍是单帧。
+        let frames = mbim::command_frames(tid, &mbim::UUID_BASIC_CONNECT, cid, kind, info, 4096);
         let deadline = Instant::now() + timeout;
-        self.write_frame(&frame, deadline)?;
+        for frame in &frames {
+            self.write_frame(frame, deadline)?;
+        }
         let body = self.read_done(mbim::MSG_COMMAND_DONE, tid, deadline)?;
         match mbim::command_status(&body) {
             Some(0) => Ok(mbim::command_info(&body).to_vec()),
@@ -264,6 +270,12 @@ pub struct MbimSession {
     pub settings: IpConfig,
     /// 激活时设备给的网络错误码（0 = 正常；非 0 时页面可提示）。
     pub nw_error: u32,
+    /// 是否已经去激活过：`stop()` 与 `Drop` 都会调用，必须**幂等**。
+    ///
+    /// 非幂等时一次断开会发两遍 deactivate（每次内含 2 次 CONNECT SET 重试，
+    /// 各 15s 超时 + CLOSE），控制口卡顿时 `stop_modem` 会被拖上一分钟；
+    /// 重复命令还会干扰后续 Start。QMI 侧已有 `v4_started` 闸门，这里对齐。
+    stopped: bool,
 }
 
 impl MbimSession {
@@ -329,6 +341,7 @@ impl MbimSession {
                 session,
                 settings,
                 nw_error,
+                stopped: false,
             },
             note,
         ))
@@ -339,6 +352,10 @@ impl MbimSession {
     }
 
     pub fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         // 去激活必须校验结果并重试（B-P1-3）：设备拒绝时若悄悄当成功，
         // 模组侧会残留激活上下文，下次 `CONNECT` 撞残留被拒。
         if let Err(e) = self.link.deactivate(self.session) {

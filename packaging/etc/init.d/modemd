@@ -7,6 +7,7 @@ USE_PROCD=1
 
 PROG=/usr/bin/modemd
 CONFIG=/etc/modemd/config.toml
+PIDFILE=/var/run/modemd.pid
 
 start_service() {
 	# 配置里的 log_file 默认落在 /var/log；OpenWrt 上 /var 是 tmpfs 软链到 /tmp，
@@ -31,6 +32,14 @@ reload_service() {
 	start
 }
 
+# netifd 拉起的 `modemd wan-client` 不属于 procd 的实例树，`stop` 只停守护进程时
+# 它们（连同 udhcpc/odhcp6c）会继续占着网卡；二进制升级后还会变成「netifd 眼里
+# 活着、实际已是旧镜像」的孤儿。这里先让它们正常收尾（TERM → 清理子进程）。
+stop_service() {
+	pkill -f "$PROG wan-client" 2>/dev/null
+	return 0
+}
+
 # ⚠️ 这里**不要**加 procd_add_reload_trigger "modemd"：那个函数监视的是
 # UCI 配置文件 /etc/config/modemd，而本服务用的是 /etc/modemd/config.toml，
 # 那条触发器会永久空转（历史上的写法）。
@@ -40,8 +49,14 @@ reload_service() {
 extra_command "status" "显示守护进程状态" do_status
 
 do_status() {
-	if pgrep -f "$PROG" >/dev/null 2>&1; then
-		echo "modemd 正在运行（pid $(pgrep -f "$PROG" | head -1)）"
+	# 只认 PID 文件里那个「带 -config 的守护进程」。
+	# 旧写法 `pgrep -f /usr/bin/modemd` 会把 `modemd wan-client` 也算进来：
+	# 守护进程已经停了、某个接口的子命令还挂着时，status 反而报「正在运行」，
+	# 正好掩盖了残留问题。
+	_pid=$(sed -n '1p' "$PIDFILE" 2>/dev/null)
+	if [ -n "$_pid" ] && [ -d "/proc/$_pid" ] &&
+		tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q -- "-config"; then
+		echo "modemd 正在运行（pid $_pid）"
 	else
 		echo "modemd 未运行"
 	fi

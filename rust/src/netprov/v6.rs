@@ -512,40 +512,102 @@ pub fn ra_ready(dev: &str) -> bool {
     false
 }
 
-/// `static` 模式补一条默认路由（`ip -6 route replace default dev <dev> metric <m>`）。
+/// 跑一条 `ip -6 …`，返回是否成功（失败只记 debug，由调用方决定是否 warn）。
+fn ip6(args: &[&str]) -> bool {
+    let mut cmd = std::process::Command::new("ip");
+    cmd.arg("-6").args(args);
+    match cmd.output() {
+        Ok(o) => o.status.success(),
+        Err(e) => {
+            log::debug!("跑不了 ip -6 {}: {e}", args.join(" "));
+            false
+        }
+    }
+}
+
+/// 每个数据网卡一条独立策略路由表（`200 + ifindex`），避免多模组同 metric
+/// 时内核里出现多条同权 default（出口不确定）。
+fn policy_table(dev: &str) -> Option<u32> {
+    let idx: u32 = std::fs::read_to_string(format!("/sys/class/net/{dev}/ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(200 + idx % 1000)
+}
+
+/// 该设备当前可用的全局 IPv6 地址（按 `ip -o -6 addr` 解析）。
+pub fn global_v6_addrs(dev: &str) -> Vec<String> {
+    let dev = dev.trim();
+    if dev.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = std::process::Command::new("ip")
+        .args(["-o", "-6", "addr", "show", "dev", dev])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(usable_v6_from_addr_line)
+        .collect();
+    out.dedup();
+    out
+}
+
+/// `static` 模式补默认路由（主表 + 每设备策略表/from 规则）。
 ///
 /// 蜂窝侧不下发 RA 时，光有地址没有默认路由 ⇒ `ping6` 直连地址能通、出公网不通。
-/// 只在设备上已经有全局地址时才补，避免装出一条黑洞路由。
+/// 只在设备上已经有全局地址时才装，避免黑洞路由；地址消失时**主动撤销**
+/// （旧实现只在断开时清，PDP 重建只剩 v4 后旧 v6 默认路由会一直黑洞）。
 pub fn ensure_static_route(dev: &str, metric: i64) -> bool {
     let dev = dev.trim();
-    if dev.is_empty() || !has_global_v6(dev) {
+    if dev.is_empty() {
+        return false;
+    }
+    if !has_global_v6(dev) {
+        remove_static_route(dev);
         return false;
     }
     let metric = if metric > 0 { metric } else { 20 };
-    match std::process::Command::new("ip")
-        .args([
-            "-6",
-            "route",
-            "replace",
-            "default",
-            "dev",
-            dev,
-            "metric",
-            &metric.to_string(),
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => true,
-        Ok(o) => {
-            log::warn!(
-                "补 IPv6 默认路由失败（dev {dev}）：{}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            false
+    let m = metric.to_string();
+    let main_ok = ip6(&["route", "replace", "default", "dev", dev, "metric", &m]);
+    if !main_ok {
+        log::warn!("补 IPv6 默认路由失败（dev {dev}, metric {metric}）");
+    }
+    // 策略表：每个网卡一张（按 ifindex 区分），源地址选路。多模组同时有 v6 时
+    // 主表里同 metric 的多条 default 由内核按规则决定 —— 有 from 规则才确定。
+    if let Some(table) = policy_table(dev) {
+        let t = table.to_string();
+        let _ = ip6(&["route", "replace", "default", "dev", dev, "table", &t]);
+        for addr in global_v6_addrs(dev).into_iter().take(4) {
+            // 已存在会失败：忽略（幂等）
+            let src = format!("{addr}/128");
+            let _ = ip6(&["rule", "add", "from", &src, "table", &t]);
         }
-        Err(e) => {
-            log::warn!("跑不了 ip -6 route（dev {dev}）: {e}");
-            false
+    }
+    main_ok
+}
+
+/// 撤销 [`ensure_static_route`] 装下的默认路由 / 策略规则。
+///
+/// 地址消失（PDP 只剩 v4、切到 RA 模式、接口重建）时调用。所有命令都
+/// best-effort：失败只记 debug，下一次组网还会再试。
+pub fn remove_static_route(dev: &str) {
+    let dev = dev.trim();
+    if dev.is_empty() {
+        return;
+    }
+    let _ = ip6(&["route", "del", "default", "dev", dev]);
+    if let Some(table) = policy_table(dev) {
+        let t = table.to_string();
+        let _ = ip6(&["route", "del", "default", "dev", dev, "table", &t]);
+        // 规则可能有多条（每个源地址一条）：删到没有为止（最多 8 次防死循环）
+        for _ in 0..8 {
+            if !ip6(&["rule", "del", "table", &t]) {
+                break;
+            }
         }
     }
 }

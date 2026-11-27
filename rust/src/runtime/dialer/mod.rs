@@ -588,7 +588,7 @@ impl DialerSupervisor {
             log::debug!("拨号协调器还没挂上 AppState，本次 kick 跳过");
             return;
         };
-        std::thread::spawn(move || self.reconcile(&state));
+        crate::runtime::spawn_blocking_detached("dial-kick", move || self.reconcile(&state));
     }
 
     /// 全部停掉（进程退出）。
@@ -611,6 +611,17 @@ impl DialerSupervisor {
             for (id, mut s) in all {
                 s.stop();
                 log::info!("原生拨号：模组 {id} 随进程退出停止");
+            }
+            // 等在途 `Session::start` 收尾：它们醒来会发现 stop_gen 变了，
+            // 会自己拆掉刚建好的会话。不等就退出会把已建好的呼叫留在模组侧
+            // （Start 最长 120s，下次启动可能撞 0xe 残留被拒）。
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !self.starting.lock().unwrap().is_empty() {
+                if Instant::now() >= deadline {
+                    log::warn!("退出时仍有原生会话在建，超过 8 秒未收尾（残留由下次启动清理）");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -1045,7 +1056,11 @@ impl DialerSupervisor {
                     );
                 }
                 self.retry.fail(id, msg.clone());
-                self.note_native_fail(id, &msg);
+                // 计划类错误（NoWdm / NoDevice / Unsupported / 缺 APN）是**配置/
+                // 拓扑问题**，重试与复位都不会自己好：只记原因，不计入自愈复位
+                // 的「连续失败」，避免每 5 次退避就把模组 `CFUN=1,1` 重启一遍
+                // （会打断 AT 采样、短信、VoLTE，还掩盖真正原因）。
+                self.note_native_config_error(id, &msg);
                 log::warn!("原生拨号：模组 {id} 算不出计划: {e}");
                 return;
             }
@@ -1276,6 +1291,14 @@ impl DialerSupervisor {
         }
     }
 
+    /// 计划类失败（配置/拓扑错误）：记录原因，但**不计入**复位次数。
+    fn note_native_config_error(&self, modem_id: u32, reason: &str) {
+        let mut g = self.rescue.lock().unwrap();
+        let e = g.entry(modem_id).or_default();
+        e.reason = reason.to_string();
+        e.fails = 0;
+    }
+
     /// 原生路径记一次失败（复位台账；错误变化清零重数，与退避表同口径）。
     fn note_native_fail(&self, modem_id: u32, reason: &str) {
         let mut g = self.rescue.lock().unwrap();
@@ -1318,7 +1341,7 @@ impl DialerSupervisor {
             }
         }
         let m = modem.clone();
-        std::thread::spawn(move || {
+        crate::runtime::spawn_blocking_detached("dial-rescue", move || {
             let _keep = Rescuing(id); // 线程结束（含 panic）自动摘牌
             let sup = supervisor();
             // 会话多半已经在失败时收掉了；复位前再收一次，别让旧会话占着控制口
@@ -1394,7 +1417,7 @@ impl DialerSupervisor {
         let from_state = st.state.clone();
         self.in_flight.lock().unwrap().insert(id);
         let guard = InFlight(id);
-        std::thread::spawn(move || {
+        crate::runtime::spawn_blocking_detached("dial-at", move || {
             let _keep = guard; // 线程结束时（含 panic）自动清标记
             let sup = supervisor();
             // APN 智能配置：识别运营商（COPS/QNWINFO）→ 需要时下发预制 APN

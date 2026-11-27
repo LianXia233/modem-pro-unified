@@ -307,6 +307,12 @@ impl Modem {
     /// 开关射频（飞行模式）。先确认固件支持 `AT+CFUN?`，不支持就直接失败
     /// —— 展锐 SIPC 那一族关射频会把设备自己的管理通道一起断掉。
     pub fn set_airplane(&self, on: bool) -> Result<()> {
+        // 只挡「开」：关（AT+CFUN=1）永远是恢复手段，任何机型都允许。
+        if on {
+            if let Some(reason) = self.airplane_blocked_reason() {
+                return Err(msg(reason));
+            }
+        }
         let st = self.airplane();
         if !st.supported {
             return Err(msg(super::airplane::airplane_blocked_reason()));

@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use serde_json::{json, Map, Value};
-use tiny_http::Request;
+use crate::http::Request;
 
 use crate::error::Result;
 use crate::http::cache::StateCache;

@@ -341,7 +341,18 @@ pub fn provision_modem_with(
     // 写进 network.modem<id>.dns 后 netifd 拉起接口即下发到 resolv.conf.auto。
     // 关掉 IPv6 时不下发 v6 那两条（见 [`super::effective_wan_dns`]）。
     if let Some(main) = plan.ifaces.first_mut() {
-        main.dns = effective_wan_dns(&state.cfg.net.wan_dns, state.wan_ipv6());
+        let configured = effective_wan_dns(&state.cfg.net.wan_dns, state.wan_ipv6());
+        // 配置优先；`wan_dns = off`（或只含被 v6 开关过滤掉的地址）时，
+        // 用模组会话上报的 DNS 兜底 —— 蜂窝网络经常不发 DHCP DNS，
+        // 有会话数据却不落地等于白白丢掉唯一来源。
+        main.dns = if configured.trim().is_empty() {
+            session
+                .as_ref()
+                .map(|s| s.dns.join(" "))
+                .unwrap_or_default()
+        } else {
+            configured
+        };
     }
     rep.ifaces = plan.ifaces.iter().map(|i| i.name.clone()).collect();
 
@@ -605,6 +616,16 @@ pub(crate) fn pick_device(modem: &Modem, occupied: &[String]) -> String {
     let onboard = |n: &str| crate::runtime::hostnic::is_onboard_iface(n);
     let names = usb_netifs_for_port(&modem.port());
     // ① QMAP mux 数据口（父口没 IP，地址在 wwan0_1）
+    //
+    // 判据必须看「**子口** + 父口 qmap_mode」：`qmap_mode=1` 这个属性只挂在
+    // 父口 `wwan0` 上，旧实现把它当成数据口返回，而真正的 `wwan0_1` 根本没
+    // 进候选（sysfs 是嵌套的，见 `usb_netifs_for_port`）。
+    for n in &names {
+        if qmap_mux_parent(n).is_some() {
+            return n.clone();
+        }
+    }
+    // ①' 兼容：固件没导出 mux 子目录（只有父口）时维持旧行为，至少不退化
     for n in &names {
         if qmap_mode(n) == 1 {
             return n.clone();
@@ -628,6 +649,31 @@ pub(crate) fn pick_device(modem: &Modem, occupied: &[String]) -> String {
     }
     // ④ 全局兜底：按**驱动**找数据口（FM350 参考实现同口径），仍排除已被占用的口
     crate::runtime::hostnic::detect_data_dev(occupied).unwrap_or_default()
+}
+
+/// 把 QMAP mux 子口名拆成 `(父口, 序号)`：`wwan0_1` / `wwan0.1` → `("wwan0","1")`。
+///
+/// 同时支持两种命名：移远/广和通 `_N`（`qmi_wwan_q/f`），以及 `.N`。
+/// 纯语法判定，不碰 sysfs；调用方再用 [`qmap_mode`] 确认父口确实是 QMAP。
+fn mux_suffix(name: &str) -> Option<(&str, &str)> {
+    let (parent, suffix) = name.rsplit_once(['_', '.'])?;
+    if parent.is_empty()
+        || suffix.is_empty()
+        || !suffix.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((parent, suffix))
+}
+
+/// 如果 `name` 是 QMAP mux 子口，返回父口名。
+pub(crate) fn qmap_mux_parent(name: &str) -> Option<String> {
+    let (parent, _) = mux_suffix(name)?;
+    if qmap_mode(parent) > 0 {
+        Some(parent.to_string())
+    } else {
+        None
+    }
 }
 
 /// 读 `/sys/class/net/<name>/qmap_mode`（不存在或读不到 = 0）。
@@ -684,6 +730,16 @@ pub fn run_once(state: &AppState) {
         match uci::read_now() {
             Ok(now) => {
                 let sections = super::cleanup::parse_sections(&now.net_text);
+                // 给「MTU 是不是我们写的」补上归属信息：只有本程序上次写下的
+                // 值才允许随会话更新，用户手改过的永不覆盖。
+                let mut existing = now.existing.clone();
+                for e in &mut existing {
+                    e.mtu_ours = state
+                        .iface_ledger
+                        .get(&e.name)
+                        .map(|r| !r.mtu_written.is_empty() && r.mtu_written == e.mtu.trim())
+                        .unwrap_or(false);
+                }
                 let modems = state.mgr.all();
                 // 「模组还在」的判据用「管理器里存在」，不看 `is_running`：
                 // 模组在但没人查过 AT 时接口仍然属于它，删了会误伤。
@@ -695,7 +751,7 @@ pub fn run_once(state: &AppState) {
                     let rep = provision_modem_with(
                         state,
                         modem,
-                        &now.existing,
+                        &existing,
                         &now.zone_sections,
                         &sections,
                     );
@@ -752,6 +808,8 @@ struct SessionNet {
     /// QMI runtime settings 的 IPv4 子网掩码（缺省为空，调用方保留计划里的 /24）。
     netmask: String,
     mtu: i64,
+    /// 会话上报的 DNS（v4 + v6）。`[net] wan_dns = off` 时作为兜底。
+    dns: Vec<String>,
 }
 
 /// 从拨号器托管器取当前会话的 runtime settings。
@@ -782,6 +840,19 @@ fn session_net(modem_id: u32) -> Option<SessionNet> {
         .unwrap_or(0)
         // 0 / 异常大的值一律不落 UCI（0 表示未知；>9000 不是蜂窝链路）
         .min(9000) as i64;
+    let dns: Vec<String> = v
+        .get("dns")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| is_dns_literal(s))
+                .map(str::to_string)
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
     Some(SessionNet {
         ipv4,
         gateway: if is_ipv4_literal(&gateway) {
@@ -795,7 +866,13 @@ fn session_net(modem_id: u32) -> Option<SessionNet> {
             String::new()
         },
         mtu,
+        dns,
     })
+}
+
+/// 会话上报的 DNS 是否为合法地址（v4/v6 都收；非法值不写 UCI）。
+fn is_dns_literal(s: &str) -> bool {
+    is_ipv4_literal(s) || s.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 /// 严格点分十进制 IPv4 字面量（四段、每段 0~255、不接受空段）。
@@ -885,5 +962,19 @@ mod tests {
             device_for(&m) != "wwan0_1",
             "模组回收后不能把旧网卡留给复用这个 id 的下一位"
         );
+    }
+
+    #[test]
+    fn mux_suffix_accepts_underscore_and_dot_names() {
+        // 移远/广和通 QMAP mux：wwan0_1；Fibocom 驱动：wwan0.1
+        assert_eq!(mux_suffix("wwan0_1"), Some(("wwan0", "1")));
+        assert_eq!(mux_suffix("wwan0.1"), Some(("wwan0", "1")));
+        // 非数字后缀（VLAN / 奇怪命名）不算 mux
+        assert_eq!(mux_suffix("eth0.100"), Some(("eth0", "100")));
+        assert_eq!(mux_suffix("wwan0_x"), None);
+        assert_eq!(mux_suffix("wwan0"), None);
+        // 注意：`eth0.100` 在语法上像 mux，但 `qmap_mux_parent` 还要求父口
+        // qmap_mode>0，所以普通 VLAN 不会被误判（本机无 sysfs 时返回 0）。
+        assert_eq!(qmap_mux_parent("wwan0_1"), None);
     }
 }
