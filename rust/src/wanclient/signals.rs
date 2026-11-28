@@ -36,7 +36,7 @@ impl Signals {
             if let Some(s) = self.inner.as_mut() {
                 return s.recv().await;
             }
-            std::future::pending::<()>().await
+            std::future::pending::<Event>().await
         }
         #[cfg(not(unix))]
         {
