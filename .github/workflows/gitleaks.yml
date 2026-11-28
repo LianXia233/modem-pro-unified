@@ -1,0 +1,33 @@
+name: gitleaks
+
+# 密钥泄漏门禁：全历史 + PR 增量。
+# 触发：push main / v* tag、pull_request、手动。设为 main 分支与 v* tag 的必需检查。
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # gitleaks-action 在 PR 上自动留评论（可用 GITLEAKS_ENABLE_COMMENTS=false 关闭）
+  pull-requests: write
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # fetch-depth: 0 —— 全历史扫描（gitleaks detect），不只是当前快照
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # v3 = Node 24 runtime（v2 的 Node 20 已被 GitHub 于 2026-09 移除）
+      # 个人账号（LianXia233）无需 GITLEAKS_LICENSE；org 账号才需要。
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
