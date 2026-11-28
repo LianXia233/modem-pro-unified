@@ -194,7 +194,7 @@ pub fn default_route_specs(show: &str) -> Vec<Vec<String>> {
 /// 不碰 LAN/WAN 的其它接口；`ip` 不存在（非 OpenWrt）时静默跳过。
 pub fn flush_stale(dev: &str) -> Vec<String> {
     let dev = dev.trim();
-    let done = Vec::new();
+    let mut done = Vec::new();
     if dev.is_empty() {
         return done;
     }
