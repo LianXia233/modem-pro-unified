@@ -75,6 +75,9 @@ jobs:
       - uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 不上传 sarif artifact：否则会被 release 的 download-artifact 全量拉进 dist，
+          # 造成 sha256sum 把解压出的 work/ 目录当文件（Is a directory）。
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
 
   build:
     name: ${{ matrix.name }}
@@ -346,9 +349,6 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-          # 只拉三个编译产物；gitleaks gate 上传的 gitleaks-results.sarif 不能混进 dist，
-          # 否则下面 sha256sum * 会把它当目录（work/）导致 "Is a directory"。
-          pattern: apk-mainline|apk-filogic|ipk-24.10
 
       # 三个 matrix 档各自带一份 SHA256SUMS.txt，merge-multiple 合并时同名文件
       # 互相覆盖，最终只剩最后一档的清单（覆盖范围与实际发布文件不一致）。
