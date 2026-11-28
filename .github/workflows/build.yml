@@ -346,6 +346,9 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          # 只拉三个编译产物；gitleaks gate 上传的 gitleaks-results.sarif 不能混进 dist，
+          # 否则下面 sha256sum * 会把它当目录（work/）导致 "Is a directory"。
+          pattern: apk-mainline|apk-filogic|ipk-24.10
 
       # 三个 matrix 档各自带一份 SHA256SUMS.txt，merge-multiple 合并时同名文件
       # 互相覆盖，最终只剩最后一档的清单（覆盖范围与实际发布文件不一致）。
@@ -354,7 +357,8 @@ jobs:
         working-directory: dist
         run: |
           rm -f SHA256SUMS.txt
-          sha256sum * > SHA256SUMS.txt
+          # 保险：只校验普通文件，忽略任何意外混入的子目录（如 sarif 解压目录）
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort | xargs -r sha256sum > SHA256SUMS.txt
           echo "── 发布产物校验和 ──"
           cat SHA256SUMS.txt
 
