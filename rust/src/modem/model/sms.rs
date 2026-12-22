@@ -728,6 +728,7 @@ pub fn parse_pdu_concat_list(resp: &str) -> HashMap<String, ConcatInfo> {
 /// 把同一条长短信的各段合并为「父条目 + parts 子表」。
 ///
 /// `concat` 为空时原样返回（退化为平铺列表）。
+#[allow(dead_code)]
 pub fn group_sms_concat(list: Vec<Sms>, concat: &HashMap<String, ConcatInfo>) -> Vec<Sms> {
     if concat.is_empty() {
         return list;
