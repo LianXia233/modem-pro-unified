@@ -10,6 +10,28 @@ use serde_json::json;
 use crate::error::Result;
 use crate::http::{request, response, smsauth, AppState, Request};
 
+/// `GET /api/sms/auth_status?sms_token=...` → `{required, unlocked}`
+///
+/// 页面首屏靠它决定「直接读短信」还是「先渲染解锁卡片」，不用靠 `/api/sms/read`
+/// 的报错文案猜锁状态。
+pub fn status(
+    req: Request,
+    state: &AppState,
+    query: &HashMap<String, String>,
+) -> Result<()> {
+    let required = state.smsauth.required(&state.cfg);
+    let token = query
+        .get("sms_token")
+        .or_else(|| query.get("token"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let unlocked = state.smsauth.valid(&state.cfg, token);
+    response::ok(
+        req,
+        json!({ "required": required, "unlocked": unlocked }),
+    )
+}
+
 /// `POST /api/sms/auth {password}` → `{token, ttl}`
 pub fn auth(mut req: Request, state: &AppState, query: &HashMap<String, String>) -> Result<()> {
     let params = request::merge_form(query, &request::read_body(&mut req));
@@ -50,14 +72,19 @@ pub fn set_password(
         }
     }
     let password = params.get("password").cloned().unwrap_or_default();
+    let trimmed = password.trim().to_string();
+    if let Err(e) = crate::config::patch::set_string(
+        &state.config_path,
+        "sms",
+        "sms_password",
+        &trimmed,
+    ) {
+        return response::fail(req, -1, &format!("写入配置失败：{e}"));
+    }
     state.smsauth.set_password(&password);
     log::info!(
-        "短信锁已{}（运行期，重启后回到 [sms] sms_password）",
-        if password.trim().is_empty() {
-            "关闭"
-        } else {
-            "启用"
-        }
+        "短信锁已{}（已写入 config.toml）",
+        if trimmed.is_empty() { "关闭" } else { "启用" }
     );
     response::ok(
         req,

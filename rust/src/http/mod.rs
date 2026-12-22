@@ -12,6 +12,7 @@
 //!   · `response`   —— 统一 JSON 响应 `{"code":..,"data":..,"msg":..}`
 //!   · `auth`       —— 「跟随 LuCI 登录」闸门
 //!   · `handlers/*` —— 每个接口一个文件
+//!   · `ubus_bridge` —— ubusd 服务端对象 `modemd.request`（LuCI 进程内调用，替代 wget 代理）
 //!
 //! 接口全表见 router.rs 的 ROUTES。
 
@@ -31,6 +32,7 @@ pub(crate) mod schedule;
 mod server;
 pub(crate) mod smsauth;
 pub(crate) mod tasks;
+mod ubus_bridge;
 mod ws;
 
 use std::sync::{Arc, Mutex};
@@ -297,9 +299,15 @@ pub async fn serve(
     }
 
     // 后台采样循环：信号/网络/流量/配额/日志（见 http/loops.rs 的三类判据）
+    // ubus 桥：LuCI 控制器用 `ubus.connect().call('modemd','request',...)` 在进程内
+    // 调用同一套路由（Rust/Tokio），不再 fork wget 走回环 HTTP。ubusd 不在时静默退避重试。
+    let mut ubus_bridge = ubus_bridge::UbusBridge::start(state.clone(), shutdown.clone());
+
     loops::spawn_all(&state, &shutdown);
     log::info!("后台循环已启动：{} 条 Tokio 周期任务", loops::loop_count(&state));
-    server::run(state, shutdown).await
+    let result = server::run(state, shutdown).await;
+    ubus_bridge.shutdown();
+    result
 }
 
 /// 定时任务循环的节拍（秒；配置里 <=0 按 10 秒兜底）。

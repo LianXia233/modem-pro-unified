@@ -26,16 +26,61 @@ function memLabel(m) {
 	return m || '未报区名';
 }
 
+/* 短信锁 token：只放 sessionStorage，关闭标签页即失效；所有短信读写/删除/发送
+   请求都通过 withSmsToken() 自动携带，页面不再出现「明明解锁了还报加锁」的半成品状态。 */
+var SMS_TOKEN_KEY = 'modemd.smsToken';
+
+function getSmsToken() {
+	try { return window.sessionStorage.getItem(SMS_TOKEN_KEY) || ''; }
+	catch (e) { return ''; }
+}
+
+function setSmsToken(tok) {
+	try {
+		if (tok) window.sessionStorage.setItem(SMS_TOKEN_KEY, tok);
+		else window.sessionStorage.removeItem(SMS_TOKEN_KEY);
+	}
+	catch (e) { /* 隐私模式下不可写：退化为仅当前页面内存态 */ }
+}
+
+function withSmsToken(obj) {
+	var out = Object.assign({}, obj || {});
+	var tok = getSmsToken();
+	if (tok) out.sms_token = tok;
+	return out;
+}
+
 return view.extend({
 	load: function () {
 		fmt.ensureCss();
 		store.start(api);
 		var id = store.id() != null ? store.id() : undefined;
+		var authReq = api.get('/api/sms/auth_status', withSmsToken({ modem_id: id }))
+			.catch(function () { return { required: false, unlocked: true }; });
 		return Promise.all([
-			api.get('/api/sms/read', { modem_id: id }).catch(function () { return []; }),
+			authReq,
 			api.get('/api/sms/storage', { modem_id: id }).catch(function () { return {}; }),
 			api.get('/api/wechat').catch(function () { return {}; })
-		]);
+		]).then(function (r) {
+			var auth = r[0] || {};
+			var locked = !!(auth.required && !auth.unlocked);
+			if (locked) setSmsToken('');
+			var smsReq = locked
+				? Promise.resolve([])
+				: api.get('/api/sms/read', withSmsToken({ modem_id: id })).catch(function (e) {
+					if (e && /加锁/.test(e.message || '')) {
+						locked = true;
+						setSmsToken('');
+					}
+					return [];
+				});
+			return smsReq.then(function (list) {
+				return [list, r[1] || {}, r[2] || {}, {
+					required: !!auth.required,
+					locked: locked || !!(auth.required && !getSmsToken())
+				}];
+			});
+		});
 	},
 
 	render: function (data) {
@@ -43,7 +88,88 @@ return view.extend({
 		var list = Array.isArray(data[0]) ? data[0] : [];
 		var storage = data[1] || {};
 		var wechat = (data[2] && data[2].data) ? data[2].data : (data[2] || {});
+		var auth = data[3] || { required: false, locked: false };
+		var locked = !!auth.locked;
 		var id = store.id() != null ? store.id() : 0;
+
+		/* 解锁短信（POST /api/sms/auth） */
+		function unlockSms() {
+			var inp = document.getElementById('sms-unlock-password');
+			var pw = inp ? (inp.value || '') : '';
+			if (!pw) {
+				ui.addNotification(null, E('p', {}, '请输入短信密码'), 'warning');
+				return;
+			}
+			api.post('/api/sms/auth', { modem_id: id, password: pw }).then(function (res) {
+				if (res && res.token) setSmsToken(res.token);
+				ui.addNotification(null, E('p', {}, '已解锁，正在加载短信'), 'info');
+				window.location.reload();
+			}).catch(function (e) {
+				ui.addNotification(null, E('p', {}, '解锁失败: ' + (e.message || e)), 'error');
+			});
+		}
+
+		/* 设置 / 修改 / 关闭短信密码（POST /api/sms/password） */
+		function openPasswordModal() {
+			var mask = E('div', { 'class': 'mp-modal-mask' }, [
+				E('div', { 'class': 'mp-modal' }, [
+					E('div', { 'class': 'mp-modal-hd' }, [
+						E('h4', { 'class': 'mp-modal-title' }, auth.required ? '修改短信密码' : '设置短信密码'),
+						E('button', {
+							'class': 'mp-btn mp-btn-ghost mp-btn-sm',
+							'click': function () { document.body.removeChild(mask); }
+						}, '✕')
+					]),
+					E('div', { 'style': 'display:flex;flex-direction:column;gap:12px' }, [
+						E('p', { 'style': 'font-size:12.5px;color:var(--mp-neutral-500);margin:0;line-height:1.5' },
+							'启用后读取/删除/发送短信都需要先输入该密码；密码写入配置文件，重启后仍生效。'),
+						E('input', {
+							'id': 'modal-sms-password',
+							'class': 'mp-input',
+							'type': 'password',
+							'placeholder': '输入新的短信密码（留空 = 关闭短信锁）'
+						})
+					]),
+					E('div', { 'class': 'mp-modal-ft' }, [
+						E('button', {
+							'class': 'mp-btn mp-btn-ghost',
+							'click': function () { document.body.removeChild(mask); }
+						}, '取消'),
+						E('button', {
+							'class': 'mp-btn mp-btn-primary',
+							'click': function (b) {
+								var pw = (document.getElementById('modal-sms-password').value || '').trim();
+								if (!pw && auth.required && !confirm('留空将关闭短信锁，确定吗？')) return;
+								b.target.disabled = true;
+								b.target.textContent = '保存中…';
+								api.post('/api/sms/password', withSmsToken({ modem_id: id, password: pw })).then(function () {
+									/* 改密码会让旧 token 失效；统一清掉本地 token 回到解锁页 */
+									setSmsToken('');
+									ui.addNotification(null, E('p', {}, pw ? '短信密码已保存' : '短信锁已关闭'), 'info');
+									document.body.removeChild(mask);
+									window.location.reload();
+								}).catch(function (e) {
+									ui.addNotification(null, E('p', {}, '保存失败: ' + (e.message || e)), 'error');
+									b.target.disabled = false;
+									b.target.textContent = '保存';
+								});
+							}
+						}, '保存')
+					])
+				])
+			]);
+			document.body.appendChild(mask);
+		}
+
+		function lockNow() {
+			api.post('/api/sms/lock', withSmsToken({ modem_id: id })).then(function () {
+				setSmsToken('');
+				ui.addNotification(null, E('p', {}, '短信已重新锁定'), 'info');
+				window.location.reload();
+			}).catch(function (e) {
+				ui.addNotification(null, E('p', {}, '锁定失败: ' + (e.message || e)), 'error');
+			});
+		}
 
 		var curTab = 'list';
 		var pollTimer = null;
@@ -98,7 +224,7 @@ return view.extend({
 
 								b.target.disabled = true;
 								b.target.textContent = '提交中…';
-								task.run(api, 'sms.send', { modem_id: id, phone: to, content: body }, { timeout: 90000 })
+								task.run(api, 'sms.send', withSmsToken({ modem_id: id, phone: to, content: body }), { timeout: 90000 })
 									.then(function () {
 										ui.addNotification(null, E('p', {}, '短信已发送'), 'info');
 										document.body.removeChild(mask);
@@ -148,7 +274,7 @@ return view.extend({
 					])
 				]),
 				E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
-					E('button', {
+					locked ? '' : E('button', {
 						'class': 'mp-btn mp-btn-primary mp-btn-sm',
 						'click': function () { openSendModal(); }
 					}, [ icons.get('sms', 13), ' 发送短信' ]),
@@ -169,8 +295,57 @@ return view.extend({
 				])
 			]),
 
-			/* 3. 子页面 1：短信收件箱 */
+			/* 3. 子页面 1：短信收件箱（含可选短信锁） */
 			E('div', { 'id': 'sub-sms-list', 'class': 'mp-subpane' }, [
+				/* 短信锁状态与操作卡片 */
+				E('div', { 'class': 'mp-card', 'style': 'padding:14px 20px' }, [
+					E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px' }, [
+						E('div', { 'style': 'display:flex;align-items:center;gap:10px;font-size:13px;flex-wrap:wrap' }, [
+							E('span', { 'style': 'font-weight:600' }, '短信访问锁:'),
+							E('span', { 'class': 'mp-badge ' + (!auth.required ? 'mp-badge-muted' : (locked ? 'mp-badge-warning' : 'mp-badge-success')) },
+								!auth.required ? '未启用' : (locked ? '已锁定' : '已解锁'))
+						]),
+						E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
+							auth.required && !locked ? E('button', {
+								'class': 'mp-btn mp-btn-ghost mp-btn-sm',
+								'click': function () { lockNow(); }
+							}, '锁定短信') : '',
+							auth.required && !locked ? E('button', {
+								'class': 'mp-btn mp-btn-ghost mp-btn-sm',
+								'click': function () { openPasswordModal(); }
+							}, '修改密码') : '',
+							!auth.required ? E('button', {
+								'class': 'mp-btn mp-btn-ghost mp-btn-sm',
+								'click': function () { openPasswordModal(); }
+							}, '设置短信密码') : ''
+						])
+					])
+				])
+			].concat(locked ? [E('div', { 'class': 'mp-card' }, [
+					E('div', { 'class': 'mp-card-hd' }, [
+						E('h3', { 'class': 'mp-card-title' }, [
+							E('span', { 'innerHTML': icons.sms(17) }),
+							'短信已加锁'
+						]),
+						E('span', { 'class': 'mp-badge mp-badge-warning' }, '需要短信密码')
+					]),
+					E('div', { 'style': 'display:flex;flex-direction:column;gap:12px;max-width:420px;padding:8px 0' }, [
+						E('p', { 'style': 'font-size:13px;color:var(--mp-neutral-500);margin:0;line-height:1.6' },
+							'读取、删除、发送短信前需要输入短信密码。解锁凭据仅保存在当前标签页，1 小时后自动失效。'),
+						E('input', {
+							'id': 'sms-unlock-password',
+							'class': 'mp-input',
+							'type': 'password',
+							'placeholder': '请输入短信密码'
+						}),
+						E('div', {}, [
+							E('button', {
+								'class': 'mp-btn mp-btn-primary',
+								'click': function () { unlockSms(); }
+							}, '解锁短信')
+						])
+					])
+				])] : [
 				/* 存储区状态卡片 */
 				E('div', { 'class': 'mp-card', 'style': 'padding:14px 20px' }, [
 					E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px' }, [
@@ -212,7 +387,7 @@ return view.extend({
 									}
 									btn.disabled = true;
 									/* 切存储区要下发 AT+CPMS 再回读确认，同步 POST 会撞上代理 20s 超时 */
-									task.run(api, 'sms.storage.set', { modem_id: id, mem: mem }).then(function () {
+									task.run(api, 'sms.storage.set', withSmsToken({ modem_id: id, mem: mem })).then(function () {
 										ui.addNotification(null, E('p', {}, '已切到存储区 ' + memLabel(mem)), 'info');
 										window.location.reload();
 									}).catch(function (e) {
@@ -243,7 +418,7 @@ return view.extend({
 								'class': 'mp-btn mp-btn-danger mp-btn-sm',
 								'click': ui.createHandlerFn(self, function () {
 									if (!confirm('确定要清空模组里的所有短信吗？此操作不可逆！')) return;
-									return api.post('/api/sms/delete', { modem_id: id, all: true }).then(function () {
+									return api.post('/api/sms/delete', withSmsToken({ modem_id: id, all: true })).then(function () {
 										ui.addNotification(null, E('p', {}, '所有短信已删除'), 'info');
 										window.location.reload();
 									}).catch(function (e) {
@@ -255,7 +430,8 @@ return view.extend({
 					]),
 					E('div', { 'id': 'sms-table-wrap' }, [ self.renderSmsTable(list, id) ])
 				])
-			]),
+				])
+			),
 
 			/* 4. 子页面 2：企业微信推送管理 */
 			E('div', { 'id': 'sub-sms-wechat', 'class': 'mp-subpane', 'style': 'display:none' }, [
@@ -462,7 +638,7 @@ return view.extend({
 						'class': 'mp-btn mp-btn-danger mp-btn-sm',
 						'click': ui.createHandlerFn(self, function (btn) {
 							btn.disabled = true;
-							api.post('/api/sms/delete', { modem_id: id, index: m.index }).then(function () {
+							api.post('/api/sms/delete', withSmsToken({ modem_id: id, index: m.index })).then(function () {
 								ui.addNotification(null, E('p', {}, '已删除'), 'info');
 								window.location.reload();
 							}).catch(function (e) {

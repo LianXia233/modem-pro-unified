@@ -214,6 +214,11 @@ fn handle_post(
             })
         }
         "sms.send" => {
+            // 任务通道同样受可选短信锁约束：`POST /api/sms/send` 有闸门，
+            // `POST /api/tasks {kind:"sms.send"}` 也必须有，否则加锁形同虚设。
+            if let Some(msg) = crate::http::smsauth::deny(&state, &params) {
+                return response::fail(req, -1, &msg);
+            }
             let m = modem.clone();
             let phone = params.get("phone").cloned().unwrap_or_default();
             let content = params.get("content").cloned().unwrap_or_default();
@@ -437,7 +442,12 @@ fn build_spec(kind: &str, modem: Option<&Modem>, params: &HashMap<String, String
         | "imei.restore" | "sms.storage.set" | "dial.connect" | "dial.disconnect" => {
             let mut kv: Vec<String> = params
                 .iter()
-                .filter(|(k, _)| k.as_str() != "modem_id" && k.as_str() != "kind")
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "modem_id" | "kind" | "sms_token" | "token" | "luci_sid" | "_"
+                    )
+                })
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
             kv.sort();

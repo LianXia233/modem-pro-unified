@@ -1,23 +1,43 @@
 {
 	"luci-app-modemd": {
-		"description": "Grant access to the modemd service page (status + start/stop/restart + enable/disable)",
+		"description": "Grant access to the modemd service page (status + start/stop/restart + enable/disable) and the Rust ubus proxy",
 		"read": {
 			"file": {
-				"/etc/modemd/config.toml": [ "read" ]
+				"/etc/modemd/config.toml": [
+					"read"
+				]
 			},
 			"ubus": {
-				"luci": [ "getInitList" ],
-				"service": [ "list" ],
-				"file": [ "read" ]
+				"luci": [
+					"getInitList"
+				],
+				"service": [
+					"list"
+				],
+				"file": [
+					"read"
+				],
+				"modemd": [
+					"request"
+				]
 			}
 		},
 		"write": {
 			"file": {
-				"/etc/modemd/config.toml": [ "write" ]
+				"/etc/modemd/config.toml": [
+					"write"
+				]
 			},
 			"ubus": {
-				"luci": [ "setInitAction" ],
-				"file": [ "write" ]
+				"luci": [
+					"setInitAction"
+				],
+				"file": [
+					"write"
+				],
+				"modemd": [
+					"request"
+				]
 			}
 		}
 	}

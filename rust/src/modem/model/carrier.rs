@@ -137,14 +137,16 @@ const PLMN_TABLE: &[(&str, Carrier)] = &[
     ("46004", Carrier::Cmcc),
     ("46007", Carrier::Cmcc),
     ("46008", Carrier::Cmcc),
-    // 联通：01/06/09
+    // 联通：01/06/09/10（10 为公开码表在网段，对照 luci-app-fm350 同步）
     ("46001", Carrier::Cucc),
     ("46006", Carrier::Cucc),
     ("46009", Carrier::Cucc),
-    // 电信：03/05/11（11 为电信 LTE/NR 在网段）
+    ("46010", Carrier::Cucc),
+    // 电信：03/05/11/12（11 为 LTE/NR 在网段、12 为公开码表补充段）
     ("46003", Carrier::Cect),
     ("46005", Carrier::Cect),
     ("46011", Carrier::Cect),
+    ("46012", Carrier::Cect),
     // 广电：15
     ("46015", Carrier::Cbnet),
 ];
@@ -179,11 +181,6 @@ const PRESET_APN_TABLE: &[(&str, Carrier)] = &[
     ("cbnet", Carrier::Cbnet),
 ];
 
-/// 归一 PLMN：去空白与引号、去分隔符，只留数字（兼容 `460-11` / `"46011"` 两种写法）。
-fn norm_plmn(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_digit()).collect()
-}
-
 /// 归一 APN：小写去空白（`CNET` / ` CTNET ` 都算 ctnet）。
 fn norm_apn(s: &str) -> String {
     s.trim().to_ascii_lowercase()
@@ -201,16 +198,43 @@ fn by_name(s: Option<&str>) -> Option<Carrier> {
         .map(|(_, c)| *c)
 }
 
-fn by_plmn(s: Option<&str>) -> Option<Carrier> {
-    let p = norm_plmn(s?);
-    // 只要 MCC 460 的完整 PLMN（5~6 位）；空 / 非国内 PLMN 不认
-    if !(p.starts_with("460") && p.len() >= 5) {
+/// 规范化 PLMN 码：只接受数字/空格/连字符/引号，去分隔符后必须恰好 5 位。
+///
+/// 不接受完整 15 位 IMSI 或其它长度（避免把未知串的前 5 位误当 PLMN）。
+fn normalize_plmn(code: &str) -> String {
+    let trimmed = code.trim().trim_matches('"').trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| !(c.is_ascii_digit() || c == ' ' || c == '-'))
+    {
+        return String::new();
+    }
+    let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 5 {
+        digits
+    } else {
+        String::new()
+    }
+}
+
+/// PLMN（5 位 MCC+MNC）→ 国内四大运营商；非四大运营商 / 非法格式返回 `None`。
+///
+/// 全 crate 唯一 PLMN 归属入口：`siminfo::operator_from_plmn` 与频段消歧
+/// （`band::operator_nr_band_evidence`）都走这里，避免码表多处漂移。
+pub fn carrier_from_plmn(code: &str) -> Option<Carrier> {
+    let p = normalize_plmn(code);
+    if p.is_empty() {
         return None;
     }
     PLMN_TABLE
         .iter()
-        .find(|(k, _)| p.starts_with(k))
+        .find(|(k, _)| *k == p)
         .map(|(_, c)| *c)
+}
+
+fn by_plmn(s: Option<&str>) -> Option<Carrier> {
+    carrier_from_plmn(s?)
 }
 
 fn by_iccid(s: Option<&str>) -> Option<Carrier> {

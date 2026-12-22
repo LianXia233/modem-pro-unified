@@ -663,10 +663,7 @@ mod tests {
                     Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     Err(_) => break,
                 }
-                loop {
-                    let Some(m) = qmi::take(&mut buf) else {
-                        break;
-                    };
+                while let Some(m) = qmi::take(&mut buf) {
                     seen.lock().unwrap().push((
                         m.service,
                         m.message,

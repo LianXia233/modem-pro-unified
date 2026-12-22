@@ -780,7 +780,7 @@ impl DialerSupervisor {
             };
             let changed = intent
                 .get(&key)
-                .map(|r| r.manual_stop != true || r.stop_reason != reason)
+                .map(|r| !r.manual_stop || r.stop_reason != reason)
                 .unwrap_or(true);
             if changed {
                 intent.set(
@@ -1149,7 +1149,7 @@ impl DialerSupervisor {
                         // 健康：放回会话表（探活期间若有别人放了新的会话，
                         // 就停掉我们这份，避免同一模组重复呼叫）。
                         let mut g = self.native.lock().unwrap();
-                        if g.contains_key(&id) {
+                        if let std::collections::hash_map::Entry::Occupied(_) = g.entry(id) {
                             drop(g);
                             if let Some(mut dup) = candidate.take() {
                                 dup.stop();

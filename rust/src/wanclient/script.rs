@@ -61,6 +61,7 @@ pub fn inject_keep_counted(src: &str) -> (String, usize) {
 }
 
 /// 兼容包装：只要文本。
+#[allow(dead_code)]
 pub fn inject_keep(src: &str) -> String {
     inject_keep_counted(src).0
 }

@@ -205,6 +205,7 @@ fn take_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 }
 
 /// 从缓冲区取一帧（**不重组分片**；单帧场景与测试用）。
+#[allow(dead_code)]
 pub fn take(buf: &mut Vec<u8>) -> Option<Message> {
     let frame = take_frame(buf)?;
     let kind = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
@@ -815,7 +816,7 @@ mod tests {
     #[test]
     fn assembler_drops_out_of_order_fragment() {
         let mut asm = Assembler::new();
-        let mut frag = |current: u32, total: u32, payload: &[u8]| {
+        let frag = |current: u32, total: u32, payload: &[u8]| {
             let mut f = Vec::new();
             f.extend_from_slice(&le32(MSG_COMMAND_DONE));
             f.extend_from_slice(&le32((20 + payload.len()) as u32));

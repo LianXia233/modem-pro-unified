@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 15
     steps:
       # fetch-depth: 0 —— 全历史扫描（gitleaks detect），不只是当前快照
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false

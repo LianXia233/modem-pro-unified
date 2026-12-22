@@ -1,5 +1,5 @@
 [server]
-# modemd API 监听地址（LuCI 页面经它代理请求）。**改完必须重启服务**：/etc/init.d/modemd restart
+# modemd API 监听地址（LuCI 页面经 ubus 桥 modemd.request 直连后端，不再依赖 loopback HTTP 代理）。**改完必须重启服务**：/etc/init.d/modemd restart
 # 只想本机访问就写 127.0.0.1:9527；端口与 LuCI 的 80 不冲突，别用 80/443。
 listen = "0.0.0.0:9527"
 # 后台热插拔巡检间隔（秒）。**插拔自动检测就靠它**。
@@ -300,7 +300,7 @@ activate_ims = true
 # 两行会被忽略（不再读取），可以删掉。
 
 # 是否要求「先登录路由器管理员账号」才给调接口（非本机的直接调用都算；
-# LuCI 经 127.0.0.1 代理请求，天然免登录）。
+# LuCI 经 ubus 桥走进程内调用，天然免登录）。
 #
 # 做法（与路由器**同一套账号密码、同一个会话表**，见 module/luciauth/luciauth.go）：
 #   密码交给 rpcd 验（`session login`，LuCI 登录走的就是同一条路），

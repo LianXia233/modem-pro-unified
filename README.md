@@ -87,7 +87,7 @@
 # 重启模组管理服务
 /etc/init.d/modemd restart
 
-# 观察后台监听与 RPC 接口 (默认监听 127.0.0.1:9527 由 LuCI 同源代理)
+# 观察后台监听与 RPC 接口 (默认监听 127.0.0.1:9527；LuCI 经 ubus 桥调用，直连调试仍可用)
 netstat -tulpn | grep modemd
 ```
 
