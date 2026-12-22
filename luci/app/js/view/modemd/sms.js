@@ -771,11 +771,11 @@ return view.extend({
 							E('span', { 'innerHTML': icons.get('wechat', 17) }),
 							'QQ 机器人推送设置'
 						]),
-						E('span', { 'class': 'mp-badge ' + (qq.enabled && qq.configured ? 'mp-badge-success' : 'mp-badge-muted') },
-							!qq.configured ? '未配置完整' : (qq.enabled ? '已启用' : '已停用'))
+						E('span', { 'class': 'mp-badge ' + (qq.gateway_status === 'online' ? 'mp-badge-success' : (qq.gateway_status === 'error' ? 'mp-badge-warning' : 'mp-badge-muted')) },
+							qq.gateway_status === 'online' ? '网关在线' : (qq.gateway_status === 'connecting' ? '连接中' : (qq.gateway_status === 'error' ? '网关异常' : '未启用')))
 					]),
 					E('p', { 'style': 'font-size:12.5px;color:var(--mp-neutral-500);margin:0 0 14px;line-height:1.6' },
-						'新短信到达时通过 QQ 官方机器人 API v2 推送到群 / 私聊 / 频道。支持 Markdown 自适应（失败自动回退纯文本，600 秒冷却）、内嵌「打开管理页」按钮与每分钟节流。'),
+						'通过 QQ 官方机器人网关保持长连接，采用平台要求的「被动回复」模式（QQ 已停止 API v2 主动推送）：在 QQ 中给机器人发送消息后 5 分钟内可回复「状态 / 流量 / 短信 / 帮助」，无窗口时新短信会进入待发队列并在下次发消息时补发。支持 Markdown 自适应（失败回退纯文本，600 秒冷却）、内嵌「打开管理页」按钮与每分钟节流。'),
 					E('div', { 'class': 'mp-field' }, [
 						E('label', { 'class': 'mp-label' }, '运行开关'),
 						E('select', { 'id': 'qq-enabled', 'class': 'mp-select' }, [
@@ -796,11 +796,12 @@ return view.extend({
 						E('select', { 'id': 'qq-target-type', 'class': 'mp-select' }, [
 							E('option', { 'value': 'group', 'selected': qq.target_type === 'group' ? 'selected' : null }, '群聊（group）'),
 							E('option', { 'value': 'c2c', 'selected': qq.target_type === 'c2c' ? 'selected' : null }, '私聊（c2c）'),
-							E('option', { 'value': 'channel', 'selected': qq.target_type === 'channel' ? 'selected' : null }, '频道（channel）')
+							E('option', { 'value': 'channel', 'selected': qq.target_type === 'channel' ? 'selected' : null }, '频道（channel）'),
+							E('option', { 'value': 'bind', 'selected': qq.target_type === 'bind' ? 'selected' : null }, '自动绑定（给机器人发消息后写入 openid）')
 						])
 					]),
 					E('div', { 'class': 'mp-field' }, [
-						E('label', { 'class': 'mp-label' }, '目标 ID（群 / 用户 openid 或频道 id）'),
+						E('label', { 'class': 'mp-label' }, '目标 ID（群 / 用户 openid 或频道 id；自动绑定模式可留空）'),
 						E('input', { 'id': 'qq-target-id', 'class': 'mp-input', 'value': qq.target_id || '', 'placeholder': 'OPENID / CHANNEL_ID' })
 					]),
 					E('div', { 'class': 'mp-field' }, [
@@ -861,6 +862,10 @@ return view.extend({
 									ui.addNotification(null, E('p', {}, '请先填写并保存 AppID / AppSecret / 目标 ID'), 'warning');
 									return;
 								}
+								if (!qq.passive_ready) {
+									ui.addNotification(null, E('p', {}, 'QQ 已停止主动推送：请先在 QQ 中给机器人发送任意消息（如「状态」），5 分钟内再点测试'), 'warning');
+									return;
+								}
 								btn.disabled = true;
 								api.post('/api/qq/test', {}).then(function () {
 									ui.addNotification(null, E('p', {}, '测试消息已发送'), 'info');
@@ -873,9 +878,13 @@ return view.extend({
 						}, '发送测试消息')
 					]),
 					E('div', { 'style': 'margin-top:14px;font-size:12px;color:var(--mp-neutral-500);line-height:1.6' }, [
-						'累计成功 ' + (qq.sent_ok || 0) + ' 次 / 失败 ' + (qq.sent_fail || 0) + ' 次',
-						qq.last_send ? (' · 最近一次：' + (qq.last_send.ok ? '成功' : ('失败（' + (qq.last_send.msg || '未知') + '）')) + ' @ ' + (qq.last_send.at || '')) : '',
-						qq.transport_ok === false ? ' · ⚠ 系统缺少 curl，HTTPS 推送不可用' : ''
+						'网关：' + (qq.gateway_status || 'stopped') + (qq.gateway_error ? ('（' + qq.gateway_error + '）') : '') +
+						' · 被动回复窗口：' + (qq.passive_ready ? '可用' : '等待消息') +
+						' · 待发队列：' + (qq.pending_count || 0) + ' 条',
+						qq.gateway_last_event ? (' · 最近入站：' + qq.gateway_last_event) : '',
+						E('div', {}, '累计成功 ' + (qq.sent_ok || 0) + ' 次 / 失败 ' + (qq.sent_fail || 0) + ' 次' +
+							(qq.last_send ? (' · 最近一次：' + (qq.last_send.ok ? '成功' : ('失败（' + (qq.last_send.msg || '未知') + '）')) + ' @ ' + (qq.last_send.at || '')) : '') +
+							(qq.transport_ok === false ? ' · ⚠ 系统缺少 curl，HTTPS 推送不可用' : ''))
 					])
 				])
 			])

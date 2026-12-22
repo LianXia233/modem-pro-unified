@@ -10,7 +10,7 @@ pub struct QqConfig {
     pub enabled: bool,
     pub app_id: String,
     pub app_secret: String,
-    /// `group`（默认）/ `c2c` / `channel`
+    /// `group`（默认）/ `c2c` / `channel` / `bind`（给机器人发消息自动绑定 openid）
     pub target_type: String,
     /// 群 openid / 用户 openid / 频道 id
     pub target_id: String,
@@ -29,7 +29,7 @@ pub struct QqConfig {
 impl QqConfig {
     pub(super) fn normalize(&mut self) {
         let t = self.target_type.trim().to_ascii_lowercase();
-        self.target_type = if matches!(t.as_str(), "group" | "c2c" | "channel") {
+        self.target_type = if matches!(t.as_str(), "group" | "c2c" | "channel" | "bind") {
             t
         } else {
             "group".to_string()

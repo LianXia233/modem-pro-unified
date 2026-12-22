@@ -21,7 +21,7 @@ pub(crate) mod cache;
 mod handlers;
 pub(crate) mod hostnic;
 mod logtail;
-mod loops;
+pub(crate) mod loops;
 mod proto;
 mod push;
 mod quota;
@@ -317,6 +317,7 @@ pub async fn serve(
     // 调用同一套路由（Rust/Tokio），不再 fork wget 走回环 HTTP。ubusd 不在时静默退避重试。
     let mut ubus_bridge = ubus_bridge::UbusBridge::start(state.clone(), shutdown.clone());
 
+    crate::qq::gateway::spawn(state.clone(), shutdown.clone());
     loops::spawn_all(&state, &shutdown);
     log::info!("后台循环已启动：{} 条 Tokio 周期任务", loops::loop_count(&state));
     let result = server::run(state, shutdown).await;

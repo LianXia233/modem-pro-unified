@@ -5,6 +5,7 @@
 //! `spawn_blocking_detached` 中执行，不在 async 任务里做同步阻塞 IO）。
 
 pub mod client;
+pub mod gateway;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -43,6 +44,7 @@ pub fn parse_target_type(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "c2c" => "c2c",
         "channel" => "channel",
+        "bind" => "bind",
         _ => "group",
     }
 }

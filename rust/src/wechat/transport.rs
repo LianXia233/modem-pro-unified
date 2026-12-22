@@ -47,14 +47,7 @@ pub fn post_json_with_headers(
     body: Option<&str>,
     timeout_secs: u64,
 ) -> Result<String> {
-    for (name, value) in headers {
-        if name.is_empty()
-            || value.contains(['\r', '\n'])
-            || name.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-        {
-            return Err(msg("请求头包含非法字符"));
-        }
-    }
+    validate_headers(headers)?;
     let t = timeout_secs.clamp(1, 60);
     let mut cmd = Command::new("curl");
     cmd.arg("-s")
@@ -79,15 +72,40 @@ pub fn post_json_with_headers(
 
 /// GET 一个地址，返回响应正文（长轮询用：超时由调用方给足）。
 pub fn get(url: &str, timeout_secs: u64) -> Result<String> {
+    get_with_headers(url, &[], timeout_secs)
+}
+
+/// 带自定义请求头的 GET（QQ 网关地址查询需要 `Authorization: QQBot <token>`）。
+pub fn get_with_headers(
+    url: &str,
+    headers: &[(&str, String)],
+    timeout_secs: u64,
+) -> Result<String> {
+    validate_headers(headers)?;
     let t = timeout_secs.clamp(1, 300);
     let mut cmd = Command::new("curl");
     cmd.arg("-s")
         .arg("-m")
         .arg(t.to_string())
         .arg("-H")
-        .arg("Accept: application/json")
-        .arg(url);
+        .arg("Accept: application/json");
+    for (name, value) in headers {
+        cmd.arg("-H").arg(format!("{name}: {value}"));
+    }
+    cmd.arg(url);
     run(cmd, &format!("GET {url}"))
+}
+
+fn validate_headers(headers: &[(&str, String)]) -> Result<()> {
+    for (name, value) in headers {
+        if name.is_empty()
+            || value.contains(['\r', '\n'])
+            || name.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        {
+            return Err(msg("请求头包含非法字符"));
+        }
+    }
+    Ok(())
 }
 
 /// 跑一条 curl，把 stderr 带出来（退出码非 0 才算失败）。

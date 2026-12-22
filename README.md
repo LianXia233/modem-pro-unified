@@ -115,7 +115,7 @@ url = ""
 status_push_minutes = 0          # 定时状态巡检间隔（分钟，0 = 关闭）
 
 [qq]
-enabled = false                  # QQ 机器人官方 API v2 推送
+enabled = false                  # QQ 机器人官方网关 + 被动回复推送
 app_id = ""
 app_secret = ""
 target_type = "group"            # group / c2c / channel

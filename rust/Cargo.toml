@@ -7,6 +7,7 @@
 #   · serde/json    —— /api/* 的 JSON 响应契约
 #   · log           —— 日志门面（简单落盘实现见 src/logging.rs）
 #   · sha1/base64   —— WebSocket 握手（同端口推送 /ws、/display/ws）
+#   · tokio-tungstenite / futures-util —— QQ 官方网关长连接（被动回复模式，TLS 用 rustls）
 #   · tokio         —— **全进程统一运行时**：HTTP/WS 服务、后台周期任务、AT 回执、
 #                      信号处理与优雅退出；同步阻塞业务通过 spawn_blocking 隔离
 #   · libc          —— wan-client 在 unix 上做 kill()/SIGTERM；Windows 不引入
@@ -44,6 +45,8 @@ log = { version = "0.4", features = ["std", "alloc"] }
 sha1 = "0.10"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tokio = { version = "1", default-features = false, features = [
     "rt",
     "rt-multi-thread",

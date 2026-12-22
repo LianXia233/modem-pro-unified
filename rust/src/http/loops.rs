@@ -100,8 +100,8 @@ const STATUS_PUSH_TICK: u64 = 30;
 /// 定时状态巡检的本地计时（按模组记录上次推送时刻，Unix 秒）。
 #[derive(Default)]
 struct StatusPushLocal {
-    last_qq: HashMap<u32, i64>,
-    last_fwd: HashMap<u32, i64>,
+    last_qq: HashMap<u32, Instant>,
+    last_fwd: HashMap<u32, Instant>,
 }
 
 /// 起定时状态巡检循环：向已启用且配置好的 QQ 机器人 / Webhook 周期性推送
@@ -119,6 +119,16 @@ fn spawn_status_push(state: &Arc<AppState>, shutdown: &watch::Receiver<bool>) {
     );
 }
 
+/// 定时状态巡检是否到期：用单调时钟计算已经过的时长，避免 NTP 回拨导致长延迟。
+fn due(last: &Option<Instant>, now: Instant, minutes: u32) -> bool {
+    match last {
+        None => true,
+        Some(prev) => now
+            .checked_duration_since(*prev)
+            .is_some_and(|d| d >= Duration::from_secs(minutes as u64 * 60)),
+    }
+}
+
 fn status_push_tick(state: &AppState, local: &mut StatusPushLocal) {
     let qq_min = state.qq.status_push_minutes();
     let fwd_min = state.forward.status_push_minutes();
@@ -127,15 +137,13 @@ fn status_push_tick(state: &AppState, local: &mut StatusPushLocal) {
     if !qq_ready && !fwd_ready {
         return;
     }
-    let now = unix_now();
+    let now = Instant::now();
     for modem in state.mgr.all() {
         if !modem.is_running() {
             continue;
         }
-        let qq_due = qq_ready
-            && now - local.last_qq.get(&modem.id).copied().unwrap_or(0) >= (qq_min as i64) * 60;
-        let fwd_due = fwd_ready
-            && now - local.last_fwd.get(&modem.id).copied().unwrap_or(0) >= (fwd_min as i64) * 60;
+        let qq_due = qq_ready && due(&local.last_qq.get(&modem.id).copied(), now, qq_min);
+        let fwd_due = fwd_ready && due(&local.last_fwd.get(&modem.id).copied(), now, fwd_min);
         if !qq_due && !fwd_due {
             continue;
         }
@@ -238,7 +246,7 @@ pub(crate) fn format_status_summary(
     (plain, md)
 }
 
-fn render_status_summary(
+pub(crate) fn render_status_summary(
     state: &AppState,
     modem: &Modem,
 ) -> (String, String) {
@@ -781,12 +789,21 @@ fn spawn_netprov(state: &Arc<AppState>, interval: u64, shutdown: &watch::Receive
 #[cfg(test)]
 mod tests {
     use super::{format_status_summary, QUOTA_INTERVAL};
+    use std::time::{Duration, Instant};
     use crate::modem::model::{NetworkStatus, SignalInfo};
 
     #[test]
     fn quota_loop_ignores_clients() {
         // 配额是「24 小时都得生效」的东西：节拍固定，不看有没有客户端在线
         assert_eq!(QUOTA_INTERVAL, 60);
+    }
+
+    #[test]
+    fn status_push_interval_uses_monotonic_elapsed() {
+        let now = Instant::now();
+        assert!(super::due(&None, now, 30));
+        assert!(!super::due(&Some(now), now + Duration::from_secs(29 * 60), 30));
+        assert!(super::due(&Some(now), now + Duration::from_secs(30 * 60), 30));
     }
 
     #[test]

@@ -367,13 +367,14 @@ allowed_senders = ""
 status_push_minutes = 0
 
 [qq]
-# QQ 机器人官方 API v2 主动消息推送（对照上游 luci-app-mt5700 qqpush）。
-# 与微信机器人 / Webhook 并行生效；在「短信 → QQ 机器人推送」页填写并测试。
+# QQ 机器人网关 + 被动回复（对照上游 luci-app-mt5700 qqpush/qqbind）。
+# QQ 平台已停止 API v2 主动消息推送：Rust 侧用 tokio-tungstenite 维持官方网关，
+# 收到入站消息后 5 分钟内可被动回复；无窗口时新短信进入待发队列，下次发消息补发。
 #   enabled       总开关
 #   app_id        机器人 AppID（QQ 开放平台 → 开发设置）
 #   app_secret    机器人 AppSecret（只写不读，接口不回显明文）
-#   target_type   目标类型：group / c2c / channel
-#   target_id     目标群 openid / 用户 openid / 频道 id
+#   target_type   目标类型：group / c2c / channel / bind（bind = 发条消息自动写入 openid）
+#   target_id     目标群 openid / 用户 openid / 频道 id（bind 可留空）
 #   msg_format    auto（Markdown 失败自动回退纯文本）/ markdown / text
 #   allowed_senders  只推送这些发送者（逗号分隔子串，留空 = 不限制）
 #   admin_url     可选，https 管理页地址：Markdown 消息附「打开管理页」按钮

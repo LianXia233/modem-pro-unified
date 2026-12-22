@@ -1,4 +1,12 @@
-//! QQ 机器人运行期状态、配置覆盖、token 缓存、节流与短信推送。
+//! QQ 机器人运行期状态、配置覆盖、token 缓存、通道节流与被动回复发送。
+//!
+//! ## 为什么发送都带 `msg_id`（被动回复）
+//!
+//! QQ 开放平台已于 2025-04-21 停止 API v2 主动消息推送：没有网关事件上下文的
+//! 独立 POST 无法送达。本客户端因此只做**被动回复**——由 [`gateway`] 维持
+//! WebSocket 网关连接并记录最近一条入站消息的 `msg_id`，发送时附带
+//! `msg_id` + `msg_seq`（同一条入站消息最多回复 5 次）；没有上下文时新短信会
+//! 进入待发队列，等用户在 QQ 里给机器人发条消息后按顺序补发。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,8 +30,13 @@ use super::{
 };
 
 const PUSHED_MAX: usize = 200;
+const PENDING_MAX: usize = 20;
 const HTTP_TIMEOUT: u64 = 15;
 const SEND_RETRIES: usize = 2;
+/// 被动回复窗口（秒）：超过这个时间没有新入站消息就不能再回复。
+pub(crate) const PASSIVE_REPLY_WINDOW_SECS: u64 = 300;
+/// 同一条入站消息最多允许的回复次数（QQ 平台限制）。
+pub(crate) const MAX_PASSIVE_SEQ: u32 = 5;
 
 #[derive(Debug, Clone, Default)]
 pub struct Overrides {
@@ -53,6 +66,13 @@ pub struct QqView {
     pub max_per_minute: u32,
     pub status_push_minutes: u32,
     pub transport_ok: bool,
+    pub gateway_status: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gateway_error: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub gateway_last_event: String,
+    pub passive_ready: bool,
+    pub pending_count: usize,
     pub sent_ok: u64,
     pub sent_fail: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +82,28 @@ pub struct QqView {
 struct CachedToken {
     value: String,
     valid_until: Instant,
+}
+
+/// 最近一条入站消息上下文（被动回复凭据）。
+struct InboundContext {
+    target_type: String,
+    target_id: String,
+    msg_id: String,
+    expires_at: Instant,
+    next_seq: u32,
+}
+
+/// 没有被动回复上下文时排队的新短信（`(markdown, plain)`）。
+struct PendingAlert {
+    md: String,
+    plain: String,
+}
+
+#[derive(Default)]
+struct GatewayState {
+    status: String,
+    error: String,
+    last_event: String,
 }
 
 pub struct QqClient {
@@ -74,7 +116,9 @@ pub struct QqClient {
     last_send: Mutex<Option<QqSendRecord>>,
     sent_ok: AtomicU64,
     sent_fail: AtomicU64,
-    seq: AtomicU64,
+    inbound: Mutex<Option<InboundContext>>,
+    pending: Mutex<VecDeque<PendingAlert>>,
+    gateway: Mutex<GatewayState>,
     api_base: String,
     token_url: String,
 }
@@ -91,7 +135,12 @@ impl QqClient {
             last_send: Mutex::new(None),
             sent_ok: AtomicU64::new(0),
             sent_fail: AtomicU64::new(0),
-            seq: AtomicU64::new(1),
+            inbound: Mutex::new(None),
+            pending: Mutex::new(VecDeque::new()),
+            gateway: Mutex::new(GatewayState {
+                status: "stopped".into(),
+                ..Default::default()
+            }),
             api_base: QQ_API_BASE.to_string(),
             token_url: QQ_TOKEN_URL.to_string(),
         }
@@ -101,7 +150,7 @@ impl QqClient {
         self.ov.lock().unwrap().enabled.unwrap_or(self.cfg.enabled)
     }
 
-    fn app_id(&self) -> String {
+    pub(crate) fn app_id(&self) -> String {
         self.ov
             .lock()
             .unwrap()
@@ -123,7 +172,7 @@ impl QqClient {
             .to_string()
     }
 
-    fn target_type(&self) -> String {
+    pub(crate) fn target_type(&self) -> String {
         self.ov
             .lock()
             .unwrap()
@@ -134,7 +183,7 @@ impl QqClient {
             .to_string()
     }
 
-    fn target_id(&self) -> String {
+    pub(crate) fn target_id(&self) -> String {
         self.ov
             .lock()
             .unwrap()
@@ -194,21 +243,61 @@ impl QqClient {
             .min(1440)
     }
 
-    /// 是否已启用且三要素齐全（定时巡检用来跳过未就绪通道）。
+    /// 网关连接所需凭据（启用且 AppID / AppSecret 齐全时返回）。
+    pub(crate) fn gateway_credentials(&self) -> Option<(String, String)> {
+        if !self.enabled() {
+            return None;
+        }
+        let id = self.app_id();
+        let secret = self.app_secret();
+        if id.is_empty() || secret.is_empty() {
+            None
+        } else {
+            Some((id, secret))
+        }
+    }
+
+    /// 是否已启用且配置可投递（`bind` 模式允许目标 ID 暂时为空）。
     pub fn is_ready(&self) -> bool {
-        self.enabled() && !self.app_id().is_empty() && !self.app_secret().is_empty() && !self.target_id().is_empty()
+        self.enabled()
+            && !self.app_id().is_empty()
+            && !self.app_secret().is_empty()
+            && (!self.target_id().is_empty() || parse_target_type(&self.target_type()) == "bind")
+    }
+
+    pub(crate) fn api_base(&self) -> &str {
+        &self.api_base
+    }
+
+    /// 供网关任务在线程池里取 access_token（内部走 curl，不能在 async 线程直接调）。
+    pub(crate) fn access_token(&self) -> Result<String> {
+        self.token()
+    }
+
+    pub(crate) fn set_gateway_status(&self, status: &str, error: &str) {
+        let mut g = self.gateway.lock().unwrap();
+        g.status = status.to_string();
+        g.error = error.to_string();
+    }
+
+    pub(crate) fn note_gateway_event(&self) {
+        self.gateway.lock().unwrap().last_event = crate::logging::timestamp();
     }
 
     pub fn view(&self) -> QqView {
         let app_id = self.app_id();
         let secret = self.app_secret();
         let target_id = self.target_id();
+        let target_type = parse_target_type(&self.target_type());
+        let g = self.gateway.lock().unwrap();
         QqView {
             enabled: self.enabled(),
-            configured: !app_id.is_empty() && !secret.is_empty() && !target_id.is_empty(),
+            configured: !app_id.is_empty()
+                && !secret.is_empty()
+                && (!target_id.is_empty() || target_type == "bind"),
             app_id,
             app_secret_set: !secret.is_empty(),
-            target_type: parse_target_type(&self.target_type()).to_string(),
+            target_type: target_type.to_string(),
             target_id,
             msg_format: self.msg_format().as_str().to_string(),
             allowed_senders: self.allowed_senders(),
@@ -216,6 +305,11 @@ impl QqClient {
             max_per_minute: self.max_per_minute(),
             status_push_minutes: self.status_push_minutes(),
             transport_ok: transport::available(),
+            gateway_status: g.status.clone(),
+            gateway_error: g.error.clone(),
+            gateway_last_event: g.last_event.clone(),
+            passive_ready: self.has_passive_slot(),
+            pending_count: self.pending.lock().unwrap().len(),
             sent_ok: self.sent_ok.load(Ordering::Relaxed),
             sent_fail: self.sent_fail.load(Ordering::Relaxed),
             last_send: self.last_send.lock().unwrap().clone(),
@@ -248,8 +342,8 @@ impl QqClient {
                 }
                 "target_type" => {
                     let t = v.trim().to_ascii_lowercase();
-                    if !matches!(t.as_str(), "group" | "c2c" | "channel") {
-                        return Err(msg("目标类型只能是 group / c2c / channel"));
+                    if !matches!(t.as_str(), "group" | "c2c" | "channel" | "bind") {
+                        return Err(msg("目标类型只能是 group / c2c / channel / bind"));
                     }
                     target_type = Some(t);
                 }
@@ -293,11 +387,13 @@ impl QqClient {
             }
         }
 
-        // 用「当前生效值 + 本次修改」做启用前完整性校验
         let cand_enabled = enabled.unwrap_or_else(|| self.enabled());
         let cand_app_id = app_id.clone().unwrap_or_else(|| self.app_id());
         let cand_secret = app_secret.clone().unwrap_or_else(|| self.app_secret());
         let cand_target = target_id.clone().unwrap_or_else(|| self.target_id());
+        let cand_type = target_type
+            .clone()
+            .unwrap_or_else(|| self.target_type().to_ascii_lowercase());
         if cand_enabled {
             if cand_app_id.is_empty() {
                 return Err(msg("启用前必须填写 QQ 机器人 AppID"));
@@ -305,56 +401,117 @@ impl QqClient {
             if cand_secret.is_empty() {
                 return Err(msg("启用前必须填写 QQ 机器人 AppSecret"));
             }
-            if cand_target.is_empty() {
-                return Err(msg("启用前必须填写目标群 / 用户 / 频道 ID"));
+            if cand_target.is_empty() && cand_type != "bind" {
+                return Err(msg("启用前必须填写目标群 / 用户 / 频道 ID（或选择自动绑定）"));
             }
         }
 
-        let mut ov = self.ov.lock().unwrap();
+        let mut credentials_changed = false;
         let mut writes = Vec::new();
-        if let Some(b) = enabled {
-            ov.enabled = Some(b);
-            writes.push(("enabled".into(), b.to_string()));
+        {
+            let mut ov = self.ov.lock().unwrap();
+            if let Some(b) = enabled {
+                ov.enabled = Some(b);
+                writes.push(("enabled".into(), b.to_string()));
+            }
+            if let Some(v) = app_id {
+                credentials_changed = true;
+                ov.app_id = Some(v.clone());
+                writes.push(("app_id".into(), v));
+            }
+            if let Some(v) = app_secret {
+                credentials_changed = true;
+                ov.app_secret = Some(v.clone());
+                writes.push(("app_secret".into(), v));
+            }
+            if let Some(v) = target_type {
+                ov.target_type = Some(v.clone());
+                writes.push(("target_type".into(), v));
+            }
+            if let Some(v) = target_id {
+                ov.target_id = Some(v.clone());
+                writes.push(("target_id".into(), v));
+            }
+            if let Some(v) = msg_format {
+                ov.msg_format = Some(v.clone());
+                writes.push(("msg_format".into(), v));
+            }
+            if let Some(v) = senders {
+                ov.allowed_senders = Some(v.clone());
+                writes.push(("allowed_senders".into(), v));
+            }
+            if let Some(v) = admin_url {
+                ov.admin_url = Some(v.clone());
+                writes.push(("admin_url".into(), v));
+            }
+            if let Some(v) = max_per_minute {
+                ov.max_per_minute = Some(v);
+                writes.push(("max_per_minute".into(), v.to_string()));
+            }
+            if let Some(v) = status_push_minutes {
+                ov.status_push_minutes = Some(v);
+                writes.push(("status_push_minutes".into(), v.to_string()));
+            }
         }
-        if let Some(v) = app_id {
-            ov.app_id = Some(v.clone());
-            writes.push(("app_id".into(), v));
-        }
-        if let Some(v) = app_secret {
-            // 密钥变更后强制下次重新取 token
+        if credentials_changed {
             self.token.lock().unwrap().take();
-            ov.app_secret = Some(v.clone());
-            writes.push(("app_secret".into(), v));
-        }
-        if let Some(v) = target_type {
-            ov.target_type = Some(v.clone());
-            writes.push(("target_type".into(), v));
-        }
-        if let Some(v) = target_id {
-            ov.target_id = Some(v.clone());
-            writes.push(("target_id".into(), v));
-        }
-        if let Some(v) = msg_format {
-            ov.msg_format = Some(v.clone());
-            writes.push(("msg_format".into(), v));
-        }
-        if let Some(v) = senders {
-            ov.allowed_senders = Some(v.clone());
-            writes.push(("allowed_senders".into(), v));
-        }
-        if let Some(v) = admin_url {
-            ov.admin_url = Some(v.clone());
-            writes.push(("admin_url".into(), v));
-        }
-        if let Some(v) = max_per_minute {
-            ov.max_per_minute = Some(v);
-            writes.push(("max_per_minute".into(), v.to_string()));
-        }
-        if let Some(v) = status_push_minutes {
-            ov.status_push_minutes = Some(v);
-            writes.push(("status_push_minutes".into(), v.to_string()));
         }
         Ok(writes)
+    }
+
+    /// 自动绑定目标：`bind` 模式收到首条入站事件后更新运行期目标并返回要写盘的键值对。
+    pub(crate) fn bind_target(&self, target_type: &str, target_id: &str) -> Vec<(String, String)> {
+        let tt = parse_target_type(target_type);
+        let mut ov = self.ov.lock().unwrap();
+        ov.target_type = Some(tt.to_string());
+        ov.target_id = Some(target_id.to_string());
+        vec![
+            ("target_type".into(), tt.to_string()),
+            ("target_id".into(), target_id.to_string()),
+        ]
+    }
+
+    /// 记录一条入站消息，建立被动回复上下文（`msg_seq` 从 1 重新计数）。
+    pub(crate) fn record_inbound(&self, target_type: &str, target_id: &str, msg_id: &str) {
+        if msg_id.trim().is_empty() {
+            return;
+        }
+        *self.inbound.lock().unwrap() = Some(InboundContext {
+            target_type: target_type.to_string(),
+            target_id: target_id.to_string(),
+            msg_id: msg_id.to_string(),
+            expires_at: Instant::now() + Duration::from_secs(PASSIVE_REPLY_WINDOW_SECS),
+            next_seq: 1,
+        });
+    }
+
+    fn has_passive_slot(&self) -> bool {
+        let guard = self.inbound.lock().unwrap();
+        let Some(ctx) = guard.as_ref() else {
+            return false;
+        };
+        if Instant::now() >= ctx.expires_at || ctx.next_seq > MAX_PASSIVE_SEQ {
+            return false;
+        }
+        let want_type = parse_target_type(&self.target_type());
+        let want_id = self.target_id();
+        ctx.target_type == want_type && ctx.target_id == want_id
+    }
+
+    fn next_passive(&self) -> Option<(String, u32)> {
+        let mut guard = self.inbound.lock().unwrap();
+        let ctx = guard.as_mut()?;
+        if Instant::now() >= ctx.expires_at || ctx.next_seq > MAX_PASSIVE_SEQ {
+            return None;
+        }
+        let want_type = parse_target_type(&self.target_type());
+        let want_id = self.target_id();
+        if ctx.target_type != want_type || ctx.target_id != want_id {
+            return None;
+        }
+        let seq = ctx.next_seq;
+        ctx.next_seq += 1;
+        Some((ctx.msg_id.clone(), seq))
     }
 
     fn record(&self, r: &Result<()>, test: bool) {
@@ -375,13 +532,17 @@ impl QqClient {
 
     /// 取 access_token：缓存有效期内复用；即将过期则刷新。
     fn token(&self) -> Result<String> {
+        // 锁顺序固定为 token → ov：apply_set 改凭据时先更新 ov 并释放，再清 token，
+        // 不会反向持 ov 等 token，因此这里持 token 读 ov 既安全又能避免换凭据竞态。
         let mut cache = self.token.lock().unwrap();
         if let Some(t) = cache.as_ref() {
             if Instant::now() < t.valid_until {
                 return Ok(t.value.clone());
             }
         }
-        let body = token_payload(&self.app_id(), &self.app_secret()).to_string();
+        let app_id = self.app_id();
+        let app_secret = self.app_secret();
+        let body = token_payload(&app_id, &app_secret).to_string();
         let raw = transport::post_json(&self.token_url, Some(&body), HTTP_TIMEOUT)?;
         let (value, expires_in) = parse_token_response(&raw).map_err(msg)?;
         *cache = Some(CachedToken {
@@ -412,11 +573,20 @@ impl QqClient {
         Ok(())
     }
 
-    fn post_payload(&self, payload: &Value) -> Result<()> {
+    /// 每次尝试都领取一个新的 `(msg_id, msg_seq)` 被动回复槽位并发送。
+    fn post_passive(&self, make_payload: impl Fn(u32) -> Value) -> Result<()> {
         let url = message_url(&self.api_base, &self.target_type(), &self.target_id());
-        let body = payload.to_string();
         let mut last_err = String::new();
         for attempt in 1..=SEND_RETRIES {
+            let Some((msg_id, seq)) = self.next_passive() else {
+                return Err(msg(
+                    "QQ 平台已停止主动消息推送，需要被动回复上下文：请先在 QQ 中给机器人发送一条消息",
+                ));
+            };
+            let mut payload = make_payload(seq);
+            payload["msg_id"] = serde_json::json!(msg_id);
+            payload["msg_seq"] = serde_json::json!(seq);
+            let body = payload.to_string();
             let token = match self.token() {
                 Ok(t) => t,
                 Err(e) => {
@@ -447,14 +617,12 @@ impl QqClient {
     }
 
     fn send_text(&self, content: &str) -> Result<()> {
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        self.post_payload(&text_payload(content, seq))
+        self.post_passive(|seq| text_payload(content, seq as u64))
     }
 
     fn send_markdown_once(&self, content: &str) -> Result<()> {
         let kb = keyboard_json(&self.admin_url());
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        let first = self.post_payload(&markdown_payload(content, seq, kb.as_ref()));
+        let first = self.post_passive(|seq| markdown_payload(content, seq as u64, kb.as_ref()));
         match first {
             Ok(()) => {
                 *self.md_cooldown.lock().unwrap() = None;
@@ -462,8 +630,7 @@ impl QqClient {
             }
             Err(e) if kb.is_some() => {
                 log::warn!("QQ Markdown（含键盘）发送失败，去掉键盘重试: {e}");
-                let seq2 = self.seq.fetch_add(1, Ordering::Relaxed);
-                match self.post_payload(&markdown_payload(content, seq2, None)) {
+                match self.post_passive(|seq| markdown_payload(content, seq as u64, None)) {
                     Ok(()) => {
                         *self.md_cooldown.lock().unwrap() = None;
                         Ok(())
@@ -481,7 +648,7 @@ impl QqClient {
         }
     }
 
-    /// 发送一条消息（`throttled=false` 时跳过通道节流，供测试/实时事件使用）。
+    /// 发送一条被动回复消息（`throttled=false` 时跳过通道节流，供测试/命令回复使用）。
     pub fn send_text_message(&self, md: &str, plain: &str, throttled: bool) -> Result<()> {
         if throttled {
             self.throttle_check()?;
@@ -505,12 +672,15 @@ impl QqClient {
         }
     }
 
+    /// 发送测试消息：必须先有来自 QQ 的入站消息（被动回复上下文）。
     pub fn send_test(&self) -> Result<()> {
-        let app_id = self.app_id();
-        let secret = self.app_secret();
-        let target = self.target_id();
-        if app_id.is_empty() || secret.is_empty() || target.is_empty() {
+        if !self.is_ready() {
             return Err(msg("尚未配置完整的 AppID / AppSecret / 目标 ID"));
+        }
+        if !self.has_passive_slot() {
+            return Err(msg(
+                "QQ 平台已停止主动消息推送：请先用 QQ 给机器人发送任意消息（如「状态」），5 分钟内再点测试",
+            ));
         }
         let plain = combine_plain(
             "这是一条来自 modemd 的测试消息，说明 QQ 机器人推送链路已打通。",
@@ -522,25 +692,27 @@ impl QqClient {
         r
     }
 
-    /// 定时状态巡检推送（走通道节流）；配置不完整时返回错误。
+    /// 定时状态巡检推送（仅在有被动回复槽位时发送，不排队堆积）。
     pub fn send_status(&self, plain: &str, md: &str) -> Result<()> {
         if !self.is_ready() {
             return Err(msg("QQ 机器人未启用或配置不完整"));
+        }
+        if !self.has_passive_slot() {
+            return Err(msg(
+                "没有被动回复上下文（等待用户在 QQ 中给机器人发消息以刷新窗口）",
+            ));
         }
         let r = self.send_text_message(md, plain, true);
         self.record(&r, false);
         r
     }
 
-    /// 把新收到的短信推送到 QQ（去重 + 发送者过滤），返回成功条数。
+    /// 把新收到的短信推送到 QQ（去重 + 发送者过滤）；没有被动回复窗口时入队等待。
     pub fn push_new_sms(&self, modem_id: u32, list: &[Sms]) -> usize {
         if !self.enabled() || list.is_empty() {
             return 0;
         }
-        let app_id = self.app_id();
-        let secret = self.app_secret();
-        let target = self.target_id();
-        if app_id.is_empty() || secret.is_empty() || target.is_empty() {
+        if !self.is_ready() {
             log::debug!("QQ 推送：配置不完整，跳过");
             return 0;
         }
@@ -578,17 +750,54 @@ impl QqClient {
             };
             let plain = render_sms_plain(&label, &s.number, &s.timestamp, &s.content, &parts);
             let md = render_sms_markdown(&label, &s.number, &s.timestamp, &s.content, &parts);
-            let r = self.send_text_message(&md, &plain, true);
-            self.record(&r, false);
-            match r {
-                Ok(()) => sent += 1,
-                Err(e) => log::warn!("QQ 推送失败（模组 {modem_id}）: {e}"),
+            if self.has_passive_slot() {
+                let r = self.send_text_message(&md, &plain, true);
+                self.record(&r, false);
+                match r {
+                    Ok(()) => sent += 1,
+                    Err(e) => log::warn!("QQ 推送失败（模组 {modem_id}）: {e}"),
+                }
+            } else {
+                let mut q = self.pending.lock().unwrap();
+                if q.len() >= PENDING_MAX {
+                    q.pop_front();
+                }
+                q.push_back(PendingAlert { md, plain });
+                log::info!("QQ 推送：暂无被动回复窗口，新短信已加入待发队列");
             }
         }
         if sent > 0 {
             log::info!("QQ 推送：已推送 {sent} 条新短信（模组 {modem_id}）");
         }
         sent
+    }
+
+    /// 有新的入站消息上下文后，按顺序补发待发队列（受 5 次回复上限约束）。
+    pub fn flush_pending(&self) -> usize {
+        let mut sent = 0usize;
+        loop {
+            if !self.has_passive_slot() {
+                break;
+            }
+            let Some(item) = self.pending.lock().unwrap().pop_front() else {
+                break;
+            };
+            let r = self.send_text_message(&item.md, &item.plain, true);
+            self.record(&r, false);
+            match r {
+                Ok(()) => sent += 1,
+                Err(e) => {
+                    log::warn!("QQ 待发短信补发失败，保留队列头: {e}");
+                    self.pending.lock().unwrap().push_front(item);
+                    break;
+                }
+            }
+        }
+        sent
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap().len()
     }
 }
 
@@ -629,6 +838,17 @@ mod tests {
         assert!(c2.apply_set(&[("msg_format".into(), "html".into())]).is_err());
         assert!(c2.apply_set(&[("max_per_minute".into(), "61".into())]).is_err());
         assert!(c2.apply_set(&[("admin_url".into(), "http://router".into())]).is_err());
+        // bind 模式允许目标 ID 为空（但 AppID / AppSecret 仍需齐全）
+        assert!(c2
+            .apply_set(&[
+                ("enabled".into(), "1".into()),
+                ("app_id".into(), "1".into()),
+                ("app_secret".into(), "s".into()),
+                ("target_type".into(), "bind".into()),
+            ])
+            .is_ok());
+        assert!(c2.is_ready());
+        assert_eq!(c2.target_id(), "");
     }
 
     #[test]
@@ -649,6 +869,17 @@ mod tests {
     }
 
     #[test]
+    fn changing_app_id_invalidates_cached_token() {
+        let c = QqClient::new(&cfg());
+        *c.token.lock().unwrap() = Some(CachedToken {
+            value: "old".into(),
+            valid_until: Instant::now() + Duration::from_secs(60),
+        });
+        c.apply_set(&[("app_id".into(), "999".into())]).unwrap();
+        assert!(c.token.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn throttle_blocks_after_limit() {
         let c = QqClient::new(&QqConfig {
             max_per_minute: 2,
@@ -660,12 +891,41 @@ mod tests {
     }
 
     #[test]
-    fn forbidden_sender_not_pushed() {
+    fn passive_reply_slots_are_limited_and_match_target() {
+        let c = QqClient::new(&cfg());
+        assert!(!c.has_passive_slot());
+        c.record_inbound("group", "OPENID", "m1");
+        assert!(c.has_passive_slot());
+        for seq in 1..=MAX_PASSIVE_SEQ {
+            let (id, s) = c.next_passive().unwrap();
+            assert_eq!(id, "m1");
+            assert_eq!(s, seq);
+        }
+        assert!(!c.has_passive_slot());
+        assert!(c.next_passive().is_none());
+        // 目标不匹配的入站消息不能用于回复
+        c.record_inbound("group", "OTHER", "m2");
+        assert!(!c.has_passive_slot());
+    }
+
+    #[test]
+    fn unsolicited_send_is_rejected_not_silently_successful() {
+        let c = QqClient::new(&cfg());
+        let err = c.send_test().unwrap_err().to_string();
+        assert!(err.contains("主动消息"));
+        assert!(!c.has_passive_slot());
+        assert_eq!(c.sent_ok.load(Ordering::Relaxed), 0);
+        // 未配置完整时给出更直接的配置错误
+        let c2 = QqClient::new(&QqConfig::default());
+        assert!(c2.send_test().unwrap_err().to_string().contains("配置完整"));
+    }
+
+    #[test]
+    fn sms_without_context_is_queued_and_forbidden_sender_ignored() {
         let c = QqClient::new(&QqConfig {
             allowed_senders: "10086".into(),
             ..cfg()
         });
-        // 只验证过滤逻辑：不调用网络；allowed_senders 生效时 fresh 为空返回 0
         let sms = Sms {
             index: "1".into(),
             status: "REC UNREAD".into(),
@@ -675,5 +935,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.push_new_sms(0, &[sms]), 0);
+        assert_eq!(c.pending_count(), 0);
+
+        let sms2 = Sms {
+            index: "2".into(),
+            status: "REC UNREAD".into(),
+            number: "10086".into(),
+            timestamp: "2026-12-22".into(),
+            content: "验证码 1234".into(),
+            ..Default::default()
+        };
+        assert_eq!(c.push_new_sms(0, &[sms2]), 0);
+        assert_eq!(c.pending_count(), 1);
+    }
+
+    #[test]
+    fn bind_target_updates_runtime_target_only_for_bind() {
+        let c = QqClient::new(&QqConfig {
+            enabled: true,
+            app_id: "1".into(),
+            app_secret: "s".into(),
+            target_type: "bind".into(),
+            ..Default::default()
+        });
+        let w = c.bind_target("c2c", "USER_OPENID");
+        assert!(w.iter().any(|(k, v)| k == "target_id" && v == "USER_OPENID"));
+        assert_eq!(c.target_type(), "c2c");
+        assert_eq!(c.target_id(), "USER_OPENID");
+        assert!(c.is_ready());
     }
 }
