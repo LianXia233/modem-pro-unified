@@ -9,6 +9,43 @@
 > `SUPPORT_MATRIX.md` / `DIAL_STATE_MACHINE.md`）**均只是历史记录**，
 > 不得作为当前设计依据；当前事实以源码、`config.toml` 注释与 git 历史为准。
 
+## [未发布]
+
+### 架构：LuCI 访问后端改为 ubus 桥（移除 ucode wget）
+
+- Rust/Tokio 后端注册 ubus 对象 `modemd`，方法 `request(path, method, body)`；内部复用
+  `http::router::handle` + `spawn_blocking`，带 150s 超时、32 并发上限与 blob 深度/尺寸校验，
+  响应体以 JSON 字符串字段 `json` 原样回传（不丢 `null` 字段）。
+- `luci/app/ucode/controller/modemd_api.uc` 改走 `require('ubus')` 的 `conn.call('modemd','request', …)`，
+  删除 `fs.popen(wget)` 与 `backend_port`/`shell_quote`；ACL 增加 `modemd` 对象权限，
+  Makefile 依赖由 `ucode-mod-fs` 改为 `ucode-mod-ubus`。
+- ubus crate 对损坏 blob 会在 debug 构建内部 panic：桥接层统一 `catch_unwind` 兜成错误，
+  不影响守护进程。
+
+### 安全：短信锁闭环
+
+- 新增 `GET /api/sms/auth_status` 返回 `{required, unlocked}`；`set_password` 修改后同步写回
+  `config.toml` 的 `[sms] sms_password`。
+- `POST /api/tasks` 的 `sms.send` 接入 `smsauth::deny`，任务通道不再绕过短信锁；
+  dedupe key 过滤 `sms_token/token/luci_sid/_`，避免凭据进入去重键。
+- LuCI 短信页新增锁状态卡片、解锁输入、设置/修改密码、立即锁定，并在读取/发送/删除/切换存储区
+  时自动携带 `sms_token`（sessionStorage，仅当前标签页）。
+
+### 修复：对照 luci-app-fm350 补齐运营商与 NR 频段
+
+- 统一 PLMN 码表到 `carrier::carrier_from_plmn`（仅接受 5 位数字），补齐 46010（联通）、
+  46012（电信）；`siminfo::operator_from_plmn` 复用之。
+- `band::nr_band_from_arfcn(arfcn, operator)` 增加运营商频谱证据消歧：
+  3300–3400 MHz 对电信/联通/广电判 n77，3400–3600 MHz 对电信/联通判 n78，3800–4200 MHz 判 n77，
+  其余重叠区保持 `n77/n78`；补齐 n20/n28 重叠标注。
+- 小区解析（`parse_cell_line`、`+GTCCINFO`、厂商结果 `finish`、`CellScanResult::from_cells`）
+  接入带 PLMN 的 `band_from_earfcn_for_plmn`，并补齐 EARFCN `653334..=680000 → 77`。
+
+### 维护
+
+- 新增 `AGENTS.md` 维护约定（Rust/Tokio 健康、脱敏、时间口径、变更日志、验证命令）。
+- CI 全部 actions 统一 Node24 原生版本（`checkout@v7`、`upload-artifact@v7`、`download-artifact@v8`）。
+
 ## [1.3.0] - 2026-11-28
 
 本版完成 **Rust + Tokio 全栈异步化**，并在 v1.2.0 的基础上对照 QModem、ouyangzq/modem-pro、
