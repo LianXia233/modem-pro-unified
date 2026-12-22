@@ -30,10 +30,23 @@ pub fn handle(mut req: Request, state: &AppState, query: &HashMap<String, String
     };
     match result {
         Ok(removed) => {
-            log::info!("模组 {} 删除短信（all={all}）", modem.id);
+            let mut archive_removed = 0usize;
+            if all {
+                let key = crate::modem::model::schedule::quota_key(&modem);
+                archive_removed = state.sms_archive.clear(&key);
+            }
+            log::info!(
+                "模组 {} 删除短信（all={all}，归档清除 {archive_removed} 条）",
+                modem.id
+            );
             response::ok(
                 req,
-                json!({ "modem_id": modem.id, "all": all, "removed": removed }),
+                json!({
+                    "modem_id": modem.id,
+                    "all": all,
+                    "removed": removed,
+                    "archive_removed": archive_removed
+                }),
             )
         }
         Err(e) => response::fail(req, -1, &e.to_string()),

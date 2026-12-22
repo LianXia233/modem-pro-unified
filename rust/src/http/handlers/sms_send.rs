@@ -28,6 +28,20 @@ pub fn handle(mut req: Request, state: &AppState, query: &HashMap<String, String
     match modem.send_sms(&phone, &content) {
         Ok(r) => {
             log::info!("模组 {} 发出短信至 {}（{} 段）", modem.id, r.phone, r.parts);
+            // 模组不保存已发送短信：成功后写本地归档，失败不写（避免把没发出的也当已发）
+            let key = crate::modem::model::schedule::quota_key(&modem);
+            let ts = crate::modem::model::format_archive_timestamp(
+                crate::logging::unix_now(),
+                crate::logging::tz_offset_secs(),
+            );
+            state.sms_archive.add(
+                &key,
+                &r.phone,
+                content.trim(),
+                &ts,
+                r.parts,
+                r.ucs2,
+            );
             response::ok(req, serde_json::to_value(r)?)
         }
         Err(e) => response::fail(req, -1, &e.to_string()),

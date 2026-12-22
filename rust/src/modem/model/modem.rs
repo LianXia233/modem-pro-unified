@@ -463,6 +463,41 @@ impl Modem {
         })
     }
 
+    /// 查询短信中心号码（`AT+CSCA?`）。
+    pub fn query_smsc(&self) -> Result<sms::SmsCenter> {
+        let cmd = "AT+CSCA?";
+        let resp = self.with_at_prio(Prio::Bulk, |p| p.command(cmd, self.cmd_timeout))?;
+        if let Some(e) = error_line(&resp) {
+            return Err(crate::error::msg(format!("查询短信中心失败: {e}")));
+        }
+        sms::parse_csca(&resp).ok_or_else(|| crate::error::msg("无法解析 AT+CSCA? 应答"))
+    }
+
+    /// 设置短信中心号码（`AT+CSCA="<number>",<type>`）。
+    ///
+    /// 号码与类型在拼进 AT 前严格校验：不允许引号/逗号/控制字符注入。
+    pub fn set_smsc(&self, number: &str, smsc_type: i32) -> Result<sms::SmsCenter> {
+        let number = number.trim();
+        if !sms::valid_smsc_number(number) {
+            return Err(crate::error::msg(
+                "短信中心号码格式不对：只能包含可选的 + 前缀与 3~20 位数字",
+            ));
+        }
+        if !sms::valid_smsc_type(smsc_type) {
+            return Err(crate::error::msg("短信中心类型应在 128~255 之间（常用 145）"));
+        }
+        let cmd = format!("AT+CSCA=\"{number}\",{smsc_type}");
+        let resp = self.with_at_prio(Prio::Bulk, |p| p.command(&cmd, self.cmd_timeout))?;
+        if let Some(e) = error_line(&resp) {
+            return Err(crate::error::msg(format!("设置短信中心失败: {e}")));
+        }
+        Ok(sms::SmsCenter {
+            number: number.to_string(),
+            smsc_type,
+            raw: resp.trim().to_string(),
+        })
+    }
+
     /// 短信条数（总数 / 未读；没读过就是 0/0）—— 角标推送用。
     pub fn sms_counts(&self) -> (usize, usize) {
         self.sms

@@ -60,7 +60,8 @@ return view.extend({
 		return Promise.all([
 			authReq,
 			api.get('/api/sms/storage', { modem_id: id }).catch(function () { return {}; }),
-			api.get('/api/wechat').catch(function () { return {}; })
+			api.get('/api/wechat').catch(function () { return {}; }),
+			api.get('/api/forward').catch(function () { return {}; })
 		]).then(function (r) {
 			var auth = r[0] || {};
 			var locked = !!(auth.required && !auth.unlocked);
@@ -74,11 +75,14 @@ return view.extend({
 					}
 					return [];
 				});
-			return smsReq.then(function (list) {
-				return [list, r[1] || {}, r[2] || {}, {
+			var smscReq = locked
+				? Promise.resolve(null)
+				: api.get('/api/sms/smsc', withSmsToken({ modem_id: id })).catch(function () { return null; });
+			return Promise.all([smsReq, smscReq]).then(function (sr) {
+				return [sr[0], r[1] || {}, r[2] || {}, {
 					required: !!auth.required,
 					locked: locked || !!(auth.required && !getSmsToken())
-				}];
+				}, r[3] || {}, sr[1] || null];
 			});
 		});
 	},
@@ -90,6 +94,8 @@ return view.extend({
 		var wechat = (data[2] && data[2].data) ? data[2].data : (data[2] || {});
 		var auth = data[3] || { required: false, locked: false };
 		var locked = !!auth.locked;
+		var forward = (data[4] && data[4].data) ? data[4].data : (data[4] || {});
+		var smsc = data[5] || null;
 		var id = store.id() != null ? store.id() : 0;
 
 		/* 解锁短信（POST /api/sms/auth） */
@@ -259,6 +265,66 @@ return view.extend({
 			document.body.appendChild(mask);
 		}
 
+		/* 设置短信中心号码（POST /api/sms/smsc） */
+		function openSmscModal() {
+			var mask = E('div', { 'class': 'mp-modal-mask' }, [
+				E('div', { 'class': 'mp-modal' }, [
+					E('div', { 'class': 'mp-modal-hd' }, [
+						E('h4', { 'class': 'mp-modal-title' }, '设置短信中心号码'),
+						E('button', {
+							'class': 'mp-btn mp-btn-ghost mp-btn-sm',
+							'click': function () { document.body.removeChild(mask); }
+						}, '×')
+					]),
+					E('div', { 'class': 'mp-modal-bd' }, [
+						E('div', { 'class': 'mp-field' }, [
+							E('label', { 'class': 'mp-label' }, '短信中心号码（SMSC）'),
+							E('input', {
+								'id': 'modal-smsc-number',
+								'class': 'mp-input',
+								'placeholder': '+8613800100500',
+								'value': smsc ? (smsc.number || '') : ''
+							})
+						]),
+						E('div', { 'class': 'mp-field' }, [
+							E('label', { 'class': 'mp-label' }, '类型（TON/NPI，常用 145）'),
+							E('select', { 'id': 'modal-smsc-type', 'class': 'mp-select' }, [
+								E('option', { 'value': '145', 'selected': !smsc || smsc.smsc_type === 145 || !smsc.smsc_type ? 'selected' : null }, '145 · 国际号码'),
+								E('option', { 'value': '129', 'selected': smsc && smsc.smsc_type === 129 ? 'selected' : null }, '129 · 国内号码'),
+								E('option', { 'value': '161', 'selected': smsc && smsc.smsc_type === 161 ? 'selected' : null }, '161 · 国内未知')
+							])
+						]),
+						E('p', { 'style': 'font-size:12px;color:var(--mp-neutral-500);margin:0;line-height:1.5' },
+							'直接下发 AT+CSCA 到模组；号码错误会导致短信无法收发，请向运营商确认后再改。')
+					]),
+					E('div', { 'class': 'mp-modal-ft' }, [
+						E('button', {
+							'class': 'mp-btn mp-btn-ghost',
+							'click': function () { document.body.removeChild(mask); }
+						}, '取消'),
+						E('button', {
+							'class': 'mp-btn mp-btn-primary',
+							'click': ui.createHandlerFn(self, function (btn) {
+								var num = (document.getElementById('modal-smsc-number').value || '').trim();
+								var typ = parseInt(document.getElementById('modal-smsc-type').value, 10) || 145;
+								if (!num) { alert('请输入短信中心号码'); return; }
+								btn.disabled = true;
+								api.post('/api/sms/smsc', withSmsToken({ modem_id: id, number: num, smsc_type: typ })).then(function () {
+									ui.addNotification(null, E('p', {}, '短信中心已更新'), 'info');
+									document.body.removeChild(mask);
+									window.location.reload();
+								}).catch(function (e) {
+									ui.addNotification(null, E('p', {}, '设置失败: ' + (e.message || e)), 'error');
+									btn.disabled = false;
+								});
+							})
+						}, '保存')
+					])
+				])
+			]);
+			document.body.appendChild(mask);
+		}
+
 		/* 根容器 */
 		var root = E('div', { 'class': 'mp-wrap' }, [
 			fmt.renderTabBar('sms'),
@@ -270,7 +336,7 @@ return view.extend({
 					E('div', {}, [
 						E('h2', { 'class': 'mp-title-text' }, '5G 终端 · ' + fmt.T('SMS')),
 						E('div', { 'class': 'mp-subtitle-text' },
-							'模组短信接收 / 发送 / 会话分段 · 企业微信机器人推送')
+							'模组短信接收 / 发送 / 发件归档 · 企业微信 / Webhook 推送')
 					])
 				]),
 				E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
@@ -292,6 +358,9 @@ return view.extend({
 				]),
 				E('button', { 'class': 'mp-subtab-btn', 'data-tab': 'wechat', 'click': function (e) { self.switchTab('wechat', e.target); } }, [
 					icons.get('wechat', 15), ' 微信机器人推送'
+				]),
+				E('button', { 'class': 'mp-subtab-btn', 'data-tab': 'forward', 'click': function (e) { self.switchTab('forward', e.target); } }, [
+					icons.get('dial', 15), ' Webhook 转发'
 				])
 			]),
 
@@ -358,7 +427,13 @@ return view.extend({
 								? E('span', { 'style': 'color:var(--mp-neutral-500)' }, '容量: ' + storage.mem1_used + ' / ' + storage.mem1_total)
 								: ''
 						]),
-						E('div', { 'style': 'display:flex;align-items:center;gap:8px' }, [
+						E('div', { 'style': 'display:flex;align-items:center;gap:8px;flex-wrap:wrap' }, [
+							E('span', { 'style': 'font-size:12px;color:var(--mp-neutral-500)' },
+								'短信中心: ' + (smsc && smsc.number ? (smsc.number + (smsc.smsc_type ? ' / ' + smsc.smsc_type : '')) : '未知')),
+							E('button', {
+								'class': 'mp-btn mp-btn-ghost mp-btn-sm',
+								'click': function () { openSmscModal(); }
+							}, '设置短信中心'),
 							E('label', { 'style': 'font-size:12px;color:var(--mp-neutral-500)' }, '切换存储区:'),
 							E('select', { 'id': 'sel-sms-mem', 'class': 'mp-select', 'style': 'min-width:120px' },
 								(function () {
@@ -405,7 +480,7 @@ return view.extend({
 					E('div', { 'class': 'mp-card-hd' }, [
 						E('h3', { 'class': 'mp-card-title' }, [
 							E('span', { 'innerHTML': icons.sms(17) }),
-							'收件箱列表 (' + list.length + ' 条)'
+							'短信列表 (' + list.length + ' 条)'
 						]),
 						E('div', { 'class': 'mp-card-actions' }, [
 							E('input', {
@@ -417,7 +492,7 @@ return view.extend({
 							E('button', {
 								'class': 'mp-btn mp-btn-danger mp-btn-sm',
 								'click': ui.createHandlerFn(self, function () {
-									if (!confirm('确定要清空模组里的所有短信吗？此操作不可逆！')) return;
+									if (!confirm('确定要清空模组里的所有短信和本地发件归档吗？此操作不可逆！')) return;
 									return api.post('/api/sms/delete', withSmsToken({ modem_id: id, all: true })).then(function () {
 										ui.addNotification(null, E('p', {}, '所有短信已删除'), 'info');
 										window.location.reload();
@@ -569,6 +644,113 @@ return view.extend({
 					])
 				])
 			])
+			,
+
+			/* 5. 子页面 3：通用 Webhook 转发 */
+			E('div', { 'id': 'sub-sms-forward', 'class': 'mp-subpane', 'style': 'display:none' }, [
+				E('div', { 'class': 'mp-card' }, [
+					E('div', { 'class': 'mp-card-hd' }, [
+						E('h3', { 'class': 'mp-card-title' }, [
+							E('span', { 'innerHTML': icons.get('dial', 17) }),
+							'Webhook 转发设置'
+						]),
+						E('span', { 'class': 'mp-badge ' + (forward.enabled && forward.configured ? 'mp-badge-success' : 'mp-badge-muted') },
+							!forward.configured ? '未配置地址' : (forward.enabled ? '已启用' : '已停用'))
+					]),
+					E('p', { 'style': 'font-size:12.5px;color:var(--mp-neutral-500);margin:0 0 14px;line-height:1.6' },
+						'新短信到达时按 JSON 模板 POST 到任意 HTTP(S) 地址（飞书 / 钉钉 / Telegram / ServerChan / 自建 Webhook）。模板占位符：{modem} {number} {time} {content} {parts}，替换后必须是合法 JSON。'),
+					E('div', { 'class': 'mp-field' }, [
+						E('label', { 'class': 'mp-label' }, '运行开关'),
+						E('select', { 'id': 'fwd-enabled', 'class': 'mp-select' }, [
+							E('option', { 'value': '1', 'selected': forward.enabled ? 'selected' : null }, '启用'),
+							E('option', { 'value': '0', 'selected': !forward.enabled ? 'selected' : null }, '停用')
+						])
+					]),
+					E('div', { 'class': 'mp-field' }, [
+						E('label', { 'class': 'mp-label' }, 'Webhook 地址'),
+						E('input', {
+							'id': 'fwd-url',
+							'class': 'mp-input',
+							'placeholder': forward.url ? ('已配置：' + forward.url + '（留空保持原地址）') : 'https://example.com/hook'
+						})
+					]),
+					E('div', { 'class': 'mp-field' }, [
+						E('label', { 'class': 'mp-label' }, 'JSON 请求体模板'),
+						E('textarea', {
+							'id': 'fwd-template',
+							'class': 'mp-input',
+							'style': 'width:100%;height:96px;resize:vertical;font-family:ui-monospace,monospace;font-size:12px'
+						}, forward.template || forward.default_template || '')
+					]),
+					E('div', { 'class': 'mp-field' }, [
+						E('label', { 'class': 'mp-label' }, '只转发这些发送者（逗号分隔子串，留空不限制）'),
+						E('input', {
+							'id': 'fwd-senders',
+							'class': 'mp-input',
+							'value': forward.allowed_senders || '',
+							'placeholder': '例如 10086,95588'
+						})
+					]),
+					E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;margin-top:12px' }, [
+						E('button', {
+							'class': 'mp-btn mp-btn-primary mp-btn-sm',
+							'click': ui.createHandlerFn(self, function (btn) {
+								var payload = {
+									enabled: document.getElementById('fwd-enabled').value === '1' ? '1' : '0',
+									template: document.getElementById('fwd-template').value || '',
+									allowed_senders: document.getElementById('fwd-senders').value || ''
+								};
+								var url = (document.getElementById('fwd-url').value || '').trim();
+								if (url) payload.url = url;
+								btn.disabled = true;
+								api.post('/api/forward/set', payload).then(function () {
+									ui.addNotification(null, E('p', {}, 'Webhook 配置已保存'), 'info');
+									window.location.reload();
+								}).catch(function (e) {
+									ui.addNotification(null, E('p', {}, '保存失败: ' + (e.message || e)), 'error');
+									btn.disabled = false;
+								});
+							})
+						}, '保存 Webhook 配置'),
+						E('button', {
+							'class': 'mp-btn mp-btn-ghost mp-btn-sm',
+							'click': ui.createHandlerFn(self, function (btn) {
+								if (!forward.configured) {
+									ui.addNotification(null, E('p', {}, '请先填写并保存 Webhook 地址'), 'warning');
+									return;
+								}
+								btn.disabled = true;
+								api.post('/api/forward/test', {}).then(function () {
+									ui.addNotification(null, E('p', {}, '测试消息已发送'), 'info');
+									btn.disabled = false;
+								}).catch(function (e) {
+									ui.addNotification(null, E('p', {}, '测试失败: ' + (e.message || e)), 'error');
+									btn.disabled = false;
+								});
+							})
+						}, '发送测试消息'),
+						forward.configured ? E('button', {
+							'class': 'mp-btn mp-btn-danger mp-btn-sm',
+							'click': ui.createHandlerFn(self, function (btn) {
+								if (!confirm('确定清除已配置的 Webhook 地址吗？')) return;
+								btn.disabled = true;
+								api.post('/api/forward/set', { enabled: '0', url: '' }).then(function () {
+									ui.addNotification(null, E('p', {}, 'Webhook 地址已清除'), 'info');
+									window.location.reload();
+								}).catch(function (e) {
+									ui.addNotification(null, E('p', {}, '清除失败: ' + (e.message || e)), 'error');
+									btn.disabled = false;
+								});
+							})
+						}, '清除地址') : ''
+					]),
+					E('div', { 'style': 'margin-top:14px;font-size:12px;color:var(--mp-neutral-500);line-height:1.6' }, [
+						'累计成功 ' + (forward.sent_ok || 0) + ' 次 / 失败 ' + (forward.sent_fail || 0) + ' 次',
+						forward.last_send ? (' · 最近一次：' + (forward.last_send.ok ? '成功' : ('失败（' + (forward.last_send.msg || '未知') + '）')) + ' @ ' + (forward.last_send.at || '')) : '',
+						forward.transport_ok === false ? ' · ⚠ 系统缺少 curl，HTTPS 推送不可用' : ''
+					])
+				])
+			])
 		]);
 
 		/* 搜索过滤绑定 */
@@ -608,7 +790,10 @@ return view.extend({
 		if (clickedBtn) clickedBtn.classList.add('active');
 
 		document.getElementById('sub-sms-list').style.display = (tabName === 'list') ? 'block' : 'none';
-		document.getElementById('sub-sms-wechat').style.display = (tabName === 'wechat') ? 'block' : 'none';
+		var wc = document.getElementById('sub-sms-wechat');
+		if (wc) wc.style.display = (tabName === 'wechat') ? 'block' : 'none';
+		var fw = document.getElementById('sub-sms-forward');
+		if (fw) fw.style.display = (tabName === 'forward') ? 'block' : 'none';
 	},
 
 	insertTag: function (tag) {
@@ -622,7 +807,8 @@ return view.extend({
 	renderSmsTable: function (list, id) {
 		var self = this;
 		var rows = (list || []).map(function (m) {
-			var isUnread = (m.status === 'REC UNREAD' || m.status === '未读');
+			var isSent = (m.direction === 'sent');
+			var isUnread = !isSent && (m.status === 'REC UNREAD' || m.status === '未读');
 			return E('tr', {}, [
 				E('td', { 'style': 'white-space:nowrap;font-size:12px;color:var(--mp-neutral-500)' }, m.timestamp || '-'),
 				E('td', { 'style': 'font-family:ui-monospace,monospace;font-weight:600' }, m.number || '-'),
@@ -631,14 +817,19 @@ return view.extend({
 					m.part_total > 1 ? E('span', { 'class': 'mp-badge mp-badge-muted', 'style': 'margin-left:6px' }, m.part_seq + '/' + m.part_total) : ''
 				]),
 				E('td', {}, [
-					E('span', { 'class': 'mp-badge ' + (isUnread ? 'mp-badge-warning' : 'mp-badge-muted') }, isUnread ? '未读' : '已读')
+					isSent
+						? E('span', { 'class': 'mp-badge mp-badge-primary' }, '已发送')
+						: E('span', { 'class': 'mp-badge ' + (isUnread ? 'mp-badge-warning' : 'mp-badge-muted') }, isUnread ? '未读' : '已读')
 				]),
 				E('td', { 'style': 'text-align:right' }, [
 					E('button', {
 						'class': 'mp-btn mp-btn-danger mp-btn-sm',
 						'click': ui.createHandlerFn(self, function (btn) {
 							btn.disabled = true;
-							api.post('/api/sms/delete', withSmsToken({ modem_id: id, index: m.index })).then(function () {
+							var p = isSent
+								? api.post('/api/sms/archive_delete', withSmsToken({ modem_id: id, id: m.archive_id }))
+								: api.post('/api/sms/delete', withSmsToken({ modem_id: id, index: m.index }));
+							p.then(function () {
 								ui.addNotification(null, E('p', {}, '已删除'), 'info');
 								window.location.reload();
 							}).catch(function (e) {
@@ -654,7 +845,7 @@ return view.extend({
 		if (!rows.length) {
 			rows = [
 				E('tr', {}, [
-					E('td', { 'colspan': 5, 'style': 'text-align:center;color:var(--mp-neutral-500);padding:24px' }, '当前存储区没有短信')
+					E('td', { 'colspan': 5, 'style': 'text-align:center;color:var(--mp-neutral-500);padding:24px' }, '当前没有短信')
 				])
 			];
 		}
@@ -662,8 +853,8 @@ return view.extend({
 		return E('table', { 'class': 'mp-table' }, [
 			E('thead', {}, [
 				E('tr', {}, [
-					E('th', { 'style': 'width:150px' }, '接收时间'),
-					E('th', { 'style': 'width:150px' }, '发件人号码'),
+					E('th', { 'style': 'width:150px' }, '时间'),
+					E('th', { 'style': 'width:150px' }, '号码'),
 					E('th', {}, '短信内容'),
 					E('th', { 'style': 'width:80px' }, '状态'),
 					E('th', { 'style': 'width:70px;text-align:right' }, '操作')

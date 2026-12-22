@@ -77,6 +77,12 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/api/sms/password"),
     ("GET", "/api/sms/storage"),
     ("POST", "/api/sms/storage"),
+    ("GET", "/api/sms/smsc"),
+    ("POST", "/api/sms/smsc"),
+    ("POST", "/api/sms/archive_delete"),
+    ("GET", "/api/forward"),
+    ("POST", "/api/forward/set"),
+    ("POST", "/api/forward/test"),
     ("GET", "/api/wechat"),
     ("POST", "/api/wechat/login"),
     ("POST", "/api/wechat/verify"),
@@ -242,6 +248,11 @@ pub fn handle(req: Request, state: Arc<AppState>) -> Result<()> {
         ("POST", "/api/sms/password") => handlers::sms_auth::set_password(req, &state, &query),
         ("GET", "/api/sms/storage") => handlers::sms_storage::handle(req, &state, &query),
         ("POST", "/api/sms/storage") => handlers::sms_storage_set::handle(req, &state, &query),
+        ("GET", "/api/sms/smsc") => handlers::sms_smsc::get(req, &state, &query),
+        ("POST", "/api/sms/smsc") => handlers::sms_smsc::set(req, &state, &query),
+        ("POST", "/api/sms/archive_delete") => {
+            handlers::sms_archive_delete::handle(req, &state, &query)
+        }
         ("GET", "/api/at") | ("POST", "/api/at") => handlers::at::handle(req, &state, &query),
         ("POST", "/api/at/port") => handlers::at_port::handle(req, &state, &query),
         ("GET", "/api/at/presets") => handlers::at_presets::handle(req, &state, &query),
@@ -260,6 +271,10 @@ pub fn handle(req: Request, state: Arc<AppState>) -> Result<()> {
         ("GET", "/api/session") => handlers::session::session(req, &state),
         ("POST", "/api/login") => handlers::session::login(req, &state, &query),
         ("POST", "/api/logout") => handlers::session::logout(req, &state),
+        // 通用 Webhook 转发
+        ("GET", "/api/forward") => handlers::forward::handle(req, &state),
+        ("POST", "/api/forward/set") => handlers::forward::set(req, &state, &query),
+        ("POST", "/api/forward/test") => handlers::forward::test(req, &state),
         // 企业微信推送（短信密码已取消，只剩外层登录闸门）
         ("GET", "/api/wechat") => handlers::wechat::handle(req, &state),
         ("POST", "/api/wechat/login") => handlers::wechat::login(req, &state),

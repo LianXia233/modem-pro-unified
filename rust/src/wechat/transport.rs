@@ -69,7 +69,7 @@ pub fn get(url: &str, timeout_secs: u64) -> Result<String> {
 /// 跑一条 curl，把 stderr 带出来（退出码非 0 才算失败）。
 fn run(mut cmd: Command, what: &str) -> Result<String> {
     if !available() {
-        return Err(msg("curl 不可用：企业微信推送需要 curl 支持 HTTPS"));
+        return Err(msg("curl 不可用：HTTPS 推送需要系统提供 curl"));
     }
     let out = cmd
         .output()

@@ -699,6 +699,207 @@ pub fn flush_all() {
     }
 }
 
+/// 发件归档最多保留多少条（每个模组）。超出丢最旧，防止台账无限增长。
+const SMS_ARCHIVE_CAP: usize = 300;
+
+/// 一条本地发件归档记录（模组本身不保存已发送短信）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SentSmsRecord {
+    pub id: String,
+    /// 目标模组稳定键（`port:/dev/...`，与配额/定时任务同口径）
+    #[serde(default)]
+    pub modem_key: String,
+    pub phone: String,
+    pub content: String,
+    /// 与模组短信同格式的 `YY/MM/DD,HH:MM:SS+ZZ`
+    pub timestamp: String,
+    #[serde(default)]
+    pub parts: usize,
+    #[serde(default)]
+    pub ucs2: bool,
+}
+
+impl SentSmsRecord {
+    /// 转成前端列表通用的 [`Sms`] 形态（`direction = "sent"`）。
+    pub fn to_sms(&self) -> crate::modem::model::Sms {
+        crate::modem::model::Sms {
+            index: String::new(),
+            status: "SENT".into(),
+            number: self.phone.clone(),
+            timestamp: self.timestamp.clone(),
+            content: self.content.clone(),
+            direction: "sent".into(),
+            archive_id: self.id.clone(),
+            ..crate::modem::model::Sms::default()
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SmsArchiveFile {
+    #[serde(default)]
+    version: i64,
+    #[serde(default)]
+    records: Vec<SentSmsRecord>,
+}
+
+struct SmsArchiveInner {
+    records: Vec<SentSmsRecord>,
+    seq: u64,
+    dirty: bool,
+}
+
+/// 短信发件归档台账（`sms_archive.json`，原子落盘）。
+pub struct SmsArchiveStore {
+    path: String,
+    inner: Mutex<SmsArchiveInner>,
+}
+
+impl SmsArchiveStore {
+    pub fn new(path: String) -> Self {
+        let mut records: Vec<SentSmsRecord> = Vec::new();
+        if let Some(f) = load_json::<SmsArchiveFile>(&path) {
+            records = f
+                .records
+                .into_iter()
+                .filter(|r| !r.id.trim().is_empty() && !r.phone.trim().is_empty())
+                .collect();
+        }
+        let seq = records.len() as u64 + 1;
+        Self {
+            path,
+            inner: Mutex::new(SmsArchiveInner {
+                records,
+                seq,
+                dirty: false,
+            }),
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// 追加一条发件记录并落盘，返回记录副本。
+    pub fn add(
+        &self,
+        modem_key: &str,
+        phone: &str,
+        content: &str,
+        timestamp: &str,
+        parts: usize,
+        ucs2: bool,
+    ) -> SentSmsRecord {
+        let rec = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.seq = g.seq.wrapping_add(1);
+            let rec = SentSmsRecord {
+                id: format!("a{:x}{:x}", crate::logging::unix_now_ms() as u64, g.seq),
+                modem_key: modem_key.to_string(),
+                phone: phone.to_string(),
+                content: content.to_string(),
+                timestamp: timestamp.to_string(),
+                parts,
+                ucs2,
+            };
+            g.records.push(rec.clone());
+            // 只保留该模组最新 SMS_ARCHIVE_CAP 条
+            let mut seen = 0usize;
+            let mut keep = Vec::with_capacity(g.records.len());
+            for r in g.records.drain(..).rev() {
+                if r.modem_key == modem_key {
+                    if seen >= SMS_ARCHIVE_CAP {
+                        continue;
+                    }
+                    seen += 1;
+                }
+                keep.push(r);
+            }
+            keep.reverse();
+            g.records = keep;
+            g.dirty = true;
+            rec
+        };
+        self.flush();
+        rec
+    }
+
+    /// 某模组的归档记录（按写入顺序）。
+    pub fn list(&self, modem_key: &str) -> Vec<SentSmsRecord> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.records
+            .iter()
+            .filter(|r| r.modem_key == modem_key)
+            .cloned()
+            .collect()
+    }
+
+    /// 删除某模组的一条归档；返回是否命中。
+    pub fn delete(&self, modem_key: &str, id: &str) -> bool {
+        let hit = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = g.records.len();
+            g.records
+                .retain(|r| !(r.modem_key == modem_key && r.id == id));
+            let hit = g.records.len() != before;
+            if hit {
+                g.dirty = true;
+            }
+            hit
+        };
+        if hit {
+            self.flush();
+        }
+        hit
+    }
+
+    /// 清空某模组的全部归档；返回删除条数。
+    pub fn clear(&self, modem_key: &str) -> usize {
+        let removed = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let before = g.records.len();
+            g.records.retain(|r| r.modem_key != modem_key);
+            let removed = before - g.records.len();
+            if removed > 0 {
+                g.dirty = true;
+            }
+            removed
+        };
+        if removed > 0 {
+            self.flush();
+        }
+        removed
+    }
+
+    /// 落盘（不持锁做 IO；失败保留脏标记等下次重试）。
+    pub fn flush(&self) {
+        let text = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.dirty {
+                return;
+            }
+            g.dirty = false;
+            serde_json::to_string(&SmsArchiveFile {
+                version: 1,
+                records: g.records.clone(),
+            })
+            .ok()
+        };
+        let Some(text) = text else {
+            return;
+        };
+        if !write_json_atomic(&self.path, &text) {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.dirty = true;
+        }
+    }
+}
+
+/// 由配置文件路径推出 `sms_archive.json`（短信发件归档）的位置。
+pub fn sms_archive_file(config_path: &str) -> String {
+    sibling_file(config_path, "sms_archive.json")
+}
+
 /// 取配置文件同目录下的 `name`。
 fn sibling_file(config_path: &str, name: &str) -> String {
     let p = std::path::Path::new(config_path);
@@ -940,7 +1141,7 @@ mod tests {
         at_port_bind_key, at_port_bind_key_scoped, atport_bind_file, atport_file,
         dial_intent_file, imei_file, quota_file, schedule_file, AtPortBindStore, AtPortStore,
         DialIntentRecord, DialIntentStore, ImeiBackup, ImeiStore, QuotaRecord, QuotaStore,
-        SchedStore,
+        SchedStore, SmsArchiveStore,
     };
     use crate::modem::model::schedule::{Action, Run, Task, KIND_BAND_LOCK};
 
@@ -1330,6 +1531,37 @@ mod tests {
         // record 后（节流窗口外首次）落盘可读回
         let reloaded = SchedStore::new(path.clone());
         assert_eq!(reloaded.snapshot()[0].modem_key, "port:COM32");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sms_archive_store_add_list_delete_reload() {
+        let dir = std::env::temp_dir().join(format!("modemd-archive-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sms_archive.json").to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&path);
+        let store = SmsArchiveStore::new(path.clone());
+        let r1 = store.add("port:/dev/ttyA", "+8613800138000", "第一条", "26/12/22,10:00:00+32", 1, false);
+        let _r2 = store.add("port:/dev/ttyB", "10086", "别的模组", "26/12/22,10:01:00+32", 1, false);
+        let _r3 = store.add("port:/dev/ttyA", "10010", "第二条", "26/12/22,10:02:00+32", 2, true);
+        let list = store.list("port:/dev/ttyA");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].phone, "+8613800138000");
+        assert_eq!(list[1].parts, 2);
+        let sms = list[0].to_sms();
+        assert!(sms.is_sent());
+        assert_eq!(sms.archive_id, r1.id);
+
+        // 跨重启读回
+        let reloaded = SmsArchiveStore::new(path.clone());
+        assert_eq!(reloaded.list("port:/dev/ttyA").len(), 2);
+        assert_eq!(reloaded.list("port:/dev/ttyB").len(), 1);
+        assert!(reloaded.delete("port:/dev/ttyA", &r1.id));
+        assert!(!reloaded.delete("port:/dev/ttyA", &r1.id));
+        assert_eq!(reloaded.clear("port:/dev/ttyA"), 1);
+        assert_eq!(reloaded.list("port:/dev/ttyA").len(), 0);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&dir);

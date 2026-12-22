@@ -226,10 +226,14 @@ fn refresh_sms_on_urc(
                 let st = state.clone();
                 let id = modem.id;
                 let batch = list.clone();
-                crate::runtime::spawn_blocking_detached("wechat-push", move || {
+                crate::runtime::spawn_blocking_detached("sms-push", move || {
                     let pushed = st.wechat.push_new_sms(id, &batch);
                     if pushed > 0 {
                         log::info!("模组 id={id} 的新短信已推送到微信（{pushed} 条）");
+                    }
+                    let fwd = st.forward.push_new_sms(id, &batch);
+                    if fwd > 0 {
+                        log::info!("模组 id={id} 的新短信已转发到 Webhook（{fwd} 条）");
                     }
                 });
             }
