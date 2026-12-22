@@ -72,22 +72,100 @@ pub fn set_password(
         }
     }
     let password = params.get("password").cloned().unwrap_or_default();
-    let trimmed = password.trim().to_string();
-    if let Err(e) = crate::config::patch::set_string(
-        &state.config_path,
-        "sms",
-        "sms_password",
-        &trimmed,
-    ) {
+    if let Err(e) = persist_password(&state.config_path, &state.smsauth, &password) {
         return response::fail(req, -1, &format!("写入配置失败：{e}"));
     }
-    state.smsauth.set_password(&password);
-    log::info!(
-        "短信锁已{}（已写入 config.toml）",
-        if trimmed.is_empty() { "关闭" } else { "启用" }
-    );
     response::ok(
         req,
         json!({ "required": state.smsauth.required(&state.cfg) }),
     )
+}
+
+/// 持久化并经运行期状态应用新短信密码（空串 = 关闭锁）。
+///
+/// 顺序必须是**先写盘、成功后才改内存**：写盘失败时保持原密码/现有 token 不变，
+/// 否则页面会看到「已启用」但重启后又丢失（或反过来写盘成功但内存没切）。
+/// 密码统一 trim 后写入与生效，避免首尾空白造成两端校验不一致。
+pub(crate) fn persist_password(
+    config_path: &str,
+    auth: &smsauth::SmsAuth,
+    raw_password: &str,
+) -> crate::error::Result<()> {
+    let trimmed = raw_password.trim();
+    crate::config::patch::set_string(config_path, "sms", "sms_password", trimmed)?;
+    auth.set_password(trimmed);
+    log::info!(
+        "短信锁已{}（已写入 config.toml）",
+        if trimmed.is_empty() { "关闭" } else { "启用" }
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn tmp_config(tag: &str, password: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("modemd-sms-auth-{}-{tag}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let _ = std::fs::write(
+            &path,
+            format!("# 注释保留
+[sms]
+sms_password = \"{password}\"\n"),
+        );
+        path
+    }
+
+    #[test]
+    fn persist_password_success_trims_and_persists() {
+        let path = tmp_config("ok", "oldpass");
+        let cfg = Config::default();
+        let auth = smsauth::SmsAuth::new();
+        auth.set_password("oldpass");
+
+        persist_password(&path.to_string_lossy(), &auth, "  newpass  ").unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("sms_password = \"newpass\""), "应写入 trim 后的密码: {text}");
+        assert!(!text.contains("  newpass  "), "配置里不应保留首尾空白");
+        // 运行期已切到新密码，旧 token 失效
+        assert!(auth.verify(&cfg, "192.0.2.1", "newpass").is_ok());
+        assert!(auth.verify(&cfg, "192.0.2.1", "oldpass").is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn persist_password_write_failure_keeps_live_password() {
+        let cfg = Config::default();
+        let auth = smsauth::SmsAuth::new();
+        auth.set_password("oldpass");
+        let tok = auth.verify(&cfg, "192.0.2.2", "oldpass").unwrap();
+
+        // 目录不存在 ⇒ 读取配置失败，必须返回 Err 且不动内存状态
+        let bad = std::env::temp_dir()
+            .join(format!("modemd-sms-missing-{}", std::process::id()))
+            .join("nope")
+            .join("config.toml");
+        let err = persist_password(&bad.to_string_lossy(), &auth, "newpass");
+        assert!(err.is_err());
+        assert!(auth.valid(&cfg, &tok), "写盘失败不能清掉现有解锁 token");
+        assert!(auth.verify(&cfg, "192.0.2.2", "oldpass").is_ok(), "旧密码应继续有效");
+        assert!(auth.verify(&cfg, "192.0.2.2", "newpass").is_err(), "新密码不能提前生效");
+    }
+
+    #[test]
+    fn persist_password_empty_disables_lock() {
+        let path = tmp_config("off", "oldpass");
+        let cfg = Config::default();
+        let auth = smsauth::SmsAuth::new();
+        auth.set_password("oldpass");
+        persist_password(&path.to_string_lossy(), &auth, "   ").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("sms_password = \"\""), "{text}");
+        assert!(!auth.required(&cfg));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
 }
