@@ -10,6 +10,7 @@
 
 mod dial;
 mod duration;
+mod forward;
 mod loader;
 mod net;
 mod ntp;
@@ -27,6 +28,7 @@ pub mod server;
 use serde::Deserialize;
 
 pub use dial::DialConfig;
+pub use forward::{ForwardConfig, DEFAULT_FORWARD_TEMPLATE};
 pub use duration::parse_duration;
 pub use loader::{default_log_file, default_pid_file, load};
 pub use net::{NetConfig, DEFAULT_WAN_DNS};
@@ -53,6 +55,7 @@ pub struct Config {
     pub dial: DialConfig,
     pub ui: UiConfig,
     pub wechat: WeChatConfig,
+    pub forward: ForwardConfig,
 }
 
 impl Config {
@@ -64,6 +67,7 @@ impl Config {
         self.quota.normalize();
         self.ui.normalize();
         self.wechat.normalize();
+        self.forward.normalize();
         self.ntp.normalize();
     }
 

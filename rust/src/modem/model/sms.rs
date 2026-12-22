@@ -53,6 +53,19 @@ pub struct Sms {
     /// 各段明细（仅成组的长短信有）
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<SmsPart>,
+    /// 方向：空 = 收件（模组存储区），`sent` = 本地发件归档。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub direction: String,
+    /// 发件归档记录 id（仅 `direction == "sent"` 时有）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub archive_id: String,
+}
+
+impl Sms {
+    /// 是否本地发件归档条目（不在模组存储区里，删除走归档接口）。
+    pub fn is_sent(&self) -> bool {
+        self.direction == "sent"
+    }
 }
 
 /// 长短信中的一段。
@@ -103,6 +116,98 @@ pub struct ConcatInfo {
     pub reference: i32,
     pub total: i32,
     pub seq: i32,
+}
+
+// ====================== SMSC（短信中心号码） ======================
+
+/// 模组上报的短信中心（`AT+CSCA?`）。
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct SmsCenter {
+    /// 短信中心号码（保留 `+` 前缀）。
+    pub number: String,
+    /// TON/NPI 类型字节（常见 129 / 145 / 161；固件没回时为 0）。
+    pub smsc_type: i32,
+    /// 模组原始应答行（排查用）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub raw: String,
+}
+
+/// 解析 `AT+CSCA?` 的应答行，例如 `+CSCA: "+8613800100500",145`。
+///
+/// 只认第一条 `+CSCA:`；号码必须通过 [`valid_smsc_number`]，类型缺省为 0。
+pub fn parse_csca(resp: &str) -> Option<SmsCenter> {
+    let raw = resp
+        .lines()
+        .map(str::trim)
+        .find(|l| l.to_ascii_uppercase().starts_with("+CSCA:"))?
+        .to_string();
+    let body = raw.split_once(':').map(|(_, b)| b.trim()).unwrap_or("");
+    // 号码通常被引号包住（`"+86...",145`）；先按引号整段取出，避免号码内
+    // 意外出现逗号时被 split 截断成"看似合法"的前半段。
+    let (num, rest) = if let Some(quoted) = body.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        (
+            quoted[..end].trim().to_string(),
+            quoted[end + 1..].trim().trim_start_matches(',').trim(),
+        )
+    } else {
+        let (n, r) = body.split_once(',').unwrap_or((body, ""));
+        (n.trim().to_string(), r.trim())
+    };
+    if !valid_smsc_number(&num) {
+        return None;
+    }
+    let smsc_type = rest.parse::<i32>().unwrap_or(0);
+    Some(SmsCenter {
+        number: num,
+        smsc_type,
+        raw,
+    })
+}
+
+/// 校验短信中心号码：可带 `+` 前缀，其余必须是数字，长度 3~20。
+///
+/// 会拼进 `AT+CSCA="…",<type>`，因此绝不允许引号、逗号、空白或控制字符。
+pub fn valid_smsc_number(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 21 {
+        return false;
+    }
+    let digits = t.strip_prefix('+').unwrap_or(t);
+    if digits.len() < 3 || digits.len() > 20 {
+        return false;
+    }
+    digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 校验 `AT+CSCA` 的类型字节（TON/NPI）：只收 128..=255 的常见国际/未知类型。
+pub fn valid_smsc_type(t: i32) -> bool {
+    (128..=255).contains(&t)
+}
+
+/// 把 Unix 秒按给定时区偏移格式化成与模组短信一致的 `YY/MM/DD,HH:MM:SS±ZZ`
+/// （ZZ 为 15 分钟单位的时区偏移）。
+///
+/// 发件归档条目用这个时间戳，才能直接与模组里的收件条目共用 `sort_newest_first`。
+pub fn format_archive_timestamp(unix_secs: i64, tz_offset_secs: i64) -> String {
+    let local = unix_secs + tz_offset_secs;
+    let days = local.div_euclid(86_400);
+    let rem = local.rem_euclid(86_400);
+    let (y, mo, d) = crate::logging::civil_from_days(days);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let q = tz_offset_secs / 900;
+    format!(
+        "{:02}/{:02}/{:02},{:02}:{:02}:{:02}{:+03}",
+        y.rem_euclid(100),
+        mo,
+        d,
+        hh,
+        mm,
+        ss,
+        q
+    )
 }
 
 // ====================== 字节 / 字符集 ======================
@@ -2554,5 +2659,46 @@ mod tests {
         assert!(!is_local_reject("+CMS ERROR: 500\r\n"));
         assert!(!is_local_reject("+CMGS: 12\r\nOK\r\n"));
         assert!(!is_local_reject("AT+CMGS=19\r\n"));
+    }
+
+    #[test]
+    fn parses_csca_and_rejects_malformed() {
+        let c = parse_csca("+CSCA: \"+8613800100500\",145\r\nOK\r\n").unwrap();
+        assert_eq!(c.number, "+8613800100500");
+        assert_eq!(c.smsc_type, 145);
+        let c2 = parse_csca("+CSCA: \"10086\"\r\nOK").unwrap();
+        assert_eq!(c2.number, "10086");
+        assert_eq!(c2.smsc_type, 0);
+        // 号码里夹引号/逗号/字母都不收，避免拼 AT 时被注入
+        assert!(parse_csca("+CSCA: \"123,456\",145").is_none());
+        assert!(parse_csca("+CSCA: \"12ab\",145").is_none());
+        assert!(parse_csca("ERROR").is_none());
+        assert!(valid_smsc_number("+8613800100500"));
+        assert!(!valid_smsc_number("+12"));
+        assert!(!valid_smsc_number("123 456"));
+        assert!(!valid_smsc_number("123\"456"));
+        assert!(valid_smsc_type(145));
+        assert!(valid_smsc_type(128));
+        assert!(!valid_smsc_type(127));
+    }
+
+    #[test]
+    fn archive_timestamp_matches_modem_format_and_sorts() {
+        // Unix 0 + UTC+8 → 1970-01-01 08:00:00，时区 +32（15 分钟单位）
+        let ts = format_archive_timestamp(0, 8 * 3600);
+        assert_eq!(ts, "70/01/01,08:00:00+32");
+        // 归档时间戳能被同一套排序函数解析
+        let sent = Sms {
+            timestamp: ts.clone(),
+            direction: "sent".into(),
+            ..Sms::default()
+        };
+        let recv = Sms {
+            timestamp: "70/01/01,07:59:59+32".into(),
+            ..Sms::default()
+        };
+        let sorted = sort_newest_first(vec![recv, sent]);
+        assert_eq!(sorted[0].direction, "sent");
+        assert!(sorted[0].is_sent());
     }
 }

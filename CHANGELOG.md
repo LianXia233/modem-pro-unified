@@ -41,6 +41,20 @@
 - 小区解析（`parse_cell_line`、`+GTCCINFO`、厂商结果 `finish`、`CellScanResult::from_cells`）
   接入带 PLMN 的 `band_from_earfcn_for_plmn`，并补齐 EARFCN `653334..=680000 → 77`。
 
+### 功能：对照 fm350 / mt5700 / QModem 补齐短信与通知模块
+
+- **本地发件归档**：模组不保存已发送短信，新增 `sms_archive.json` 台账（`SmsArchiveStore`，原子落盘、
+  每模组上限 300 条、损坏按空台账降级）；`POST /api/sms/send` 与任务通道 `sms.send` 成功后写入，
+  `GET /api/sms/read` 合并归档并按时间倒序返回（`direction = "sent"`），新增
+  `POST /api/sms/archive_delete` 单删/清空（受短信锁保护），`DELETE all` 同步清空归档。
+- **SMSC 短信中心**：新增 `GET/POST /api/sms/smsc`（`AT+CSCA?` / `AT+CSCA="号码",类型`），
+  严格校验号码与类型字节防 AT 注入，LuCI 短信页增加短信中心展示与设置弹窗。
+- **通用 Webhook 转发**：新增 `[forward]` 配置段与 `/api/forward`、`/api/forward/set`、
+  `/api/forward/test`（地址仅允许 http/https、拒绝 URL 内嵌凭据、GET 只回掩码），
+  JSON 模板占位符 `{modem}/{number}/{time}/{content}/{parts}` 按 JSON 字符串转义并校验最终 JSON，
+  支持发送者过滤与增量去重；与微信机器人并行挂接 `+CMTI` 推送，LuCI 新增「Webhook 转发」页签。
+- LuCI 短信列表区分收件/已发送状态并支持删除归档条目。
+
 ### 维护
 
 - 新增 `AGENTS.md` 维护约定（Rust/Tokio 健康、脱敏、时间口径、变更日志、验证命令）。

@@ -88,6 +88,10 @@ pub struct AppState {
     pub(crate) iface_ledger: Arc<crate::netprov::cleanup::IfaceLedger>,
     /// 企业微信推送客户端（见 wechat/，`/api/wechat/*` 与 `+CMTI` 路径共用）
     pub(crate) wechat: crate::wechat::client::WeChatClient,
+    /// 通用 Webhook 转发客户端（`[forward]`，`/api/forward/*` 与 `+CMTI` 路径共用）
+    pub(crate) forward: crate::forward::client::ForwardClient,
+    /// 短信发件归档台账（sms_archive.json：模组本身不保存已发送短信）
+    pub(crate) sms_archive: Arc<crate::runtime::store::SmsArchiveStore>,
     /// 只读状态缓存：页面首屏用「旧值 + 年龄」，不再每条都发 AT（见 http/cache.rs）
     pub(crate) cache: Arc<cache::StateCache>,
     /// 异步任务注册表：慢操作提交 → 轮询，不占 HTTP 线程与串口队列（见 http/tasks.rs）
@@ -204,6 +208,7 @@ pub async fn serve(
     let ubus = UbusClient::from_url(&cfg.ui.ubus_http);
     // 企业微信客户端要在 cfg 移进 AppState **之前**建（它持有配置快照）
     let wechat = crate::wechat::client::WeChatClient::new(&cfg.wechat);
+    let forward = crate::forward::client::ForwardClient::new(&cfg.forward);
     let state = Arc::new(AppState {
         mgr,
         cfg,
@@ -233,6 +238,10 @@ pub async fn serve(
             crate::netprov::cleanup::ledger_path(config_path),
         )),
         wechat,
+        forward,
+        sms_archive: Arc::new(crate::runtime::store::SmsArchiveStore::new(
+            crate::runtime::store::sms_archive_file(config_path),
+        )),
         cache: Arc::new(cache::StateCache::new()),
         tasks: Arc::new(tasks::Registry::new()),
         smsauth: smsauth::SmsAuth::new(),
@@ -244,6 +253,7 @@ pub async fn serve(
     log::info!("IMEI 备份台账：{}", state.imei.path());
     log::info!("AT 命令口指定：{}", state.atport.path());
     log::info!("AT 命令口绑定（VID:PID）：{}", state.atport_bind.path());
+    log::info!("短信发件归档：{}", state.sms_archive.path());
     // 退出时把节流中的台账刷掉（定时任务 5 秒合并写，SIGTERM 可能正好落在窗口里）
     {
         let sched = state.sched.clone();

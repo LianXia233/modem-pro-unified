@@ -89,7 +89,7 @@ pub use sim::{
     SimIdentity, SIM_COOLDOWN, SIM_INSERTED, SIM_REMOVED, SIM_SWAPPED, SIM_WATCH_TICK,
 };
 pub use siminfo::{ModemStatus, RoamState, Sensor};
-pub use sms::{Sms, SmsPart, SmsStorage};
+pub use sms::{format_archive_timestamp, sort_newest_first, Sms, SmsCenter, SmsPart, SmsStorage};
 pub use traffic::fmt_bps;
 pub use traffic::{TrafficSample, TrafficView, KIND_COUNTER, KIND_NONE, KIND_RATE};
 pub use urc::{kind_stats, urc_actions, KindStat, UrcAction};

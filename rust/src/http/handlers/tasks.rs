@@ -225,9 +225,18 @@ fn handle_post(
             if phone.trim().is_empty() || content.is_empty() {
                 return response::fail(req, -1, "phone / content required");
             }
+            let st = state.clone();
             tasks.submit(spec, move |t| {
                 t.progress("正在发送短信（长短信会分多条）");
                 let r = m.send_sms(&phone, &content)?;
+                // 与 POST /api/sms/send 同口径：成功后写本地发件归档
+                let key = crate::modem::model::schedule::quota_key(&m);
+                let ts = crate::modem::model::format_archive_timestamp(
+                    crate::logging::unix_now(),
+                    crate::logging::tz_offset_secs(),
+                );
+                st.sms_archive
+                    .add(&key, &r.phone, content.trim(), &ts, r.parts, r.ucs2);
                 Ok(serde_json::to_value(r)?)
             })
         }
