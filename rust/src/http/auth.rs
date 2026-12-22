@@ -5,7 +5,7 @@
 //! ubus 调不起来（非 OpenWrt / rpcd 未起）时**放行并记日志**，避免把整机用户挡在门外。
 //!
 //! 放行名单：`/api/version`、`/api/session`、`/api/login`、`/api/logout`；
-//! 本机（127.0.0.1）请求免登录。非 `/api/` 路径不再有静态页，由路由层直接 404。
+//! 本机（127.0.0.1）请求免登录（含 ubus 桥进程内调用）。非 `/api/` 路径不再有静态页，由路由层直接 404。
 
 use std::collections::HashMap;
 use std::net::IpAddr;

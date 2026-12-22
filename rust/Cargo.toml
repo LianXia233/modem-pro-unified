@@ -58,3 +58,6 @@ tokio = { version = "1", default-features = false, features = [
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# 纯 Rust 的 ubus 协议实现（BSD-2-Clause，无 C 依赖）：LuCI 控制器在进程内调用
+# `modemd.request`，替代 ucode `fs.popen(wget)` 子进程代理。
+ubus = "=0.99.0"
