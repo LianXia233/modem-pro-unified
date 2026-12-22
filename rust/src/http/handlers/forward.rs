@@ -24,7 +24,12 @@ pub fn set(mut req: Request, state: &AppState, query: &HashMap<String, String>) 
         Err(e) => return response::fail(req, -1, &e.to_string()),
     };
     for (k, v) in &writes {
-        if let Err(e) = patch::set_string(&state.config_path, "forward", k, v) {
+        let r = if k == "status_push_minutes" {
+            patch::set_raw(&state.config_path, "forward", k, v)
+        } else {
+            patch::set_string(&state.config_path, "forward", k, v)
+        };
+        if let Err(e) = r {
             return response::fail(req, -1, &format!("写回配置 {k} 失败: {e}"));
         }
     }

@@ -109,6 +109,12 @@ async fn connect_once(
                 let _ = write.send(Message::Close(None)).await;
                 return Ok(());
             }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                if state.qq.gateway_credentials().is_none() {
+                    let _ = write.send(Message::Close(None)).await;
+                    return Err("QQ 机器人已停用".into());
+                }
+            }
             _ = tokio::time::sleep_until(last_hb + hb_duration), if identified => {
                 let frame = json!({"op": 1, "d": last_seq});
                 if write.send(Message::Text(frame.to_string().into())).await.is_err() {
@@ -238,6 +244,9 @@ pub(crate) fn parse_event(event_type: &str, d: &Value) -> Option<(String, String
 }
 
 async fn handle_event(state: &Arc<AppState>, event_type: &str, d: &Value) {
+    if state.qq.gateway_credentials().is_none() {
+        return;
+    }
     let Some((et, tid, msg_id, content)) = parse_event(event_type, d) else {
         return;
     };

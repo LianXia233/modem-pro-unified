@@ -28,7 +28,9 @@
 - 新增按模组的定时状态巡检循环（`[qq]` / `[forward]` 各自 `status_push_minutes`，0 = 关闭，
   无需页面在线，使用单调时钟计时）：向已启用通道推送网络、信号与短信摘要。
 - 修复 Codex 评审发现：`apply_set` 改 AppID/AppSecret 时同步失效 token 缓存、消除
-  overrides/token 互斥锁反转；状态巡检计时改用 `Instant`。
+  overrides/token 互斥锁反转；状态巡检计时改用 `Instant`；QQ / Webhook 的布尔与整数配置改用
+  `config::patch::set_raw` 写裸 TOML 值，重启可正常加载；失败短信自动转入待发队列重试；
+  网页关闭 QQ 后 5 秒内主动断开网关并停止回复/补发。
 
 ### 修复：Codex PR #4 P1 — 短信密码持久化路径单测
 

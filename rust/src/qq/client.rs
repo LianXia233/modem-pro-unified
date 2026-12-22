@@ -650,6 +650,9 @@ impl QqClient {
 
     /// 发送一条被动回复消息（`throttled=false` 时跳过通道节流，供测试/命令回复使用）。
     pub fn send_text_message(&self, md: &str, plain: &str, throttled: bool) -> Result<()> {
+        if !self.enabled() {
+            return Err(msg("QQ 机器人未启用"));
+        }
         if throttled {
             self.throttle_check()?;
         }
@@ -755,14 +758,13 @@ impl QqClient {
                 self.record(&r, false);
                 match r {
                     Ok(()) => sent += 1,
-                    Err(e) => log::warn!("QQ 推送失败（模组 {modem_id}）: {e}"),
+                    Err(e) => {
+                        log::warn!("QQ 推送失败（模组 {modem_id}），转入待发队列: {e}");
+                        self.queue_pending(PendingAlert { md, plain });
+                    }
                 }
             } else {
-                let mut q = self.pending.lock().unwrap();
-                if q.len() >= PENDING_MAX {
-                    q.pop_front();
-                }
-                q.push_back(PendingAlert { md, plain });
+                self.queue_pending(PendingAlert { md, plain });
                 log::info!("QQ 推送：暂无被动回复窗口，新短信已加入待发队列");
             }
         }
@@ -774,6 +776,9 @@ impl QqClient {
 
     /// 有新的入站消息上下文后，按顺序补发待发队列（受 5 次回复上限约束）。
     pub fn flush_pending(&self) -> usize {
+        if !self.enabled() {
+            return 0;
+        }
         let mut sent = 0usize;
         loop {
             if !self.has_passive_slot() {
@@ -794,6 +799,14 @@ impl QqClient {
             }
         }
         sent
+    }
+
+    fn queue_pending(&self, alert: PendingAlert) {
+        let mut q = self.pending.lock().unwrap();
+        if q.len() >= PENDING_MAX {
+            q.pop_front();
+        }
+        q.push_back(alert);
     }
 
     pub fn pending_count(&self) -> usize {
@@ -946,6 +959,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.push_new_sms(0, &[sms2]), 0);
+        assert_eq!(c.pending_count(), 1);
+    }
+
+    #[test]
+    fn failed_passive_send_requeues_sms_for_retry() {
+        let c = QqClient::new(&QqConfig {
+            allowed_senders: "10086".into(),
+            max_per_minute: 1,
+            ..cfg()
+        });
+        // 已有被动回复窗口，但通道节流已满 ⇒ 本次发送失败，应进入待发队列而不是静默丢弃
+        c.record_inbound("group", "OPENID", "m1");
+        c.send_window.lock().unwrap().push_back(Instant::now());
+        let sms = Sms {
+            index: "3".into(),
+            status: "REC UNREAD".into(),
+            number: "10086".into(),
+            timestamp: "2026-12-22".into(),
+            content: "失败重试".into(),
+            ..Default::default()
+        };
+        assert_eq!(c.push_new_sms(0, std::slice::from_ref(&sms)), 0);
+        assert_eq!(c.pending_count(), 1);
+        // 同一条短信再次刷新不会重复入队（去重表已记录）
+        assert_eq!(c.push_new_sms(0, &[sms]), 0);
         assert_eq!(c.pending_count(), 1);
     }
 
