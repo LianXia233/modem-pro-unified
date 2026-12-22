@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use super::cells::{band_from_earfcn, normalize_tech, operator_name, CellInfo};
+use super::cells::{band_from_earfcn, band_from_earfcn_for_plmn, normalize_tech, operator_name, CellInfo};
 use crate::modem::vendor::Vendor;
 use crate::modem::model::network::CcInfo;
 
@@ -88,7 +88,8 @@ fn make_cell(tech: &str) -> CellInfo {
 /// 收尾：频段缺失时按频点反推；没有任何身份/频率信息则视为未上报。
 fn finish(mut c: CellInfo) -> Option<CellInfo> {
     if c.band == 0 && c.earfcn > 0 {
-        c.band = band_from_earfcn(&c.tech, c.earfcn);
+        let plmn = format!("{}{}", c.mcc, c.mnc);
+        c.band = band_from_earfcn_for_plmn(&c.tech, c.earfcn, &plmn);
     }
     if c.cell_id.is_empty() && c.pcid == 0 && c.band == 0 && c.earfcn == 0 {
         return None;

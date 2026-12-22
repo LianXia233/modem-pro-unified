@@ -112,6 +112,26 @@ impl CellScanResult {
     /// 由小区列表构造结果（按服务/邻区分类并统计）。
     /// `ca` 是本次扫描顺带查到的载波聚合状态（见 [`super::ca`]）。
     pub fn from_cells(modem_id: u32, cells: Vec<CellInfo>, ca: Option<super::ca::CaInfo>) -> Self {
+        // NR 3300–3800 MHz 的 n77/n78 重叠区：优先用服务小区 PLMN 做频谱佐证，
+        // 在拆分 serving/neighbours 之前统一修正，两个列表才不会一个 n77 一个 n78。
+        let plmn_hint = cells
+            .iter()
+            .find(|c| c.serving && valid_plmn(&c.mcc, &c.mnc))
+            .map(|c| format!("{}{}", c.mcc, c.mnc));
+        let cells = {
+            let mut cells = cells;
+            if let Some(plmn) = plmn_hint.as_deref() {
+                for c in cells.iter_mut() {
+                    if c.tech == "NR" && c.earfcn > 0 && matches!(c.band, 0 | 77 | 78) {
+                        let b = band_from_earfcn_for_plmn("NR", c.earfcn, plmn);
+                        if b > 0 {
+                            c.band = b;
+                        }
+                    }
+                }
+            }
+            cells
+        };
         let mut serving = Vec::new();
         let mut neighbours = Vec::new();
         for c in &cells {
@@ -369,7 +389,10 @@ pub fn band_from_earfcn(tech: &str, earfcn: i32) -> i32 {
             185000..=192000 => 8,
             151600..=160600 => 28,
             499200..=537999 => 41,
+            // 3300-3800：n77/n78 重叠，无运营商证据时默认落到更常见的 n78；
+            // 3800-4200：仅 n77 覆盖（旧表漏了这一段，会显示 0/未知）。
             620000..=653333 => 78,
+            653334..=680000 => 77,
             693334..=733333 => 79,
             _ => 0,
         };
@@ -393,6 +416,27 @@ pub fn band_from_earfcn(tech: &str, earfcn: i32) -> i32 {
         43590..=45589 => 43,
         _ => 0,
     }
+}
+
+/// 带运营商频谱佐证的 NR 频段反推：3300–3800 MHz 重叠区按 MCC+MNC 消歧。
+///
+/// 只在 `tech == "NR"` 且频点落在重叠区时查运营商证据；其余情况与
+/// [`band_from_earfcn`] 完全一致（不猜跨运营商结果）。
+pub fn band_from_earfcn_for_plmn(tech: &str, earfcn: i32, plmn: &str) -> i32 {
+    if tech == "NR" && earfcn > 0 {
+        if let Some(mhz) = band::nr_arfcn_mhz(earfcn as i64) {
+            if (3300.0..=3800.0).contains(&mhz) {
+                if let Some(b) = band::operator_nr_band_evidence(plmn, mhz) {
+                    return match b {
+                        "n77" => 77,
+                        "n78" => 78,
+                        _ => 78,
+                    };
+                }
+            }
+        }
+    }
+    band_from_earfcn(tech, earfcn)
 }
 
 fn valid_plmn(mcc: &str, mnc: &str) -> bool {
@@ -557,7 +601,8 @@ pub fn parse_serving_cell(rest: &str, raw: &str) -> Option<CellInfo> {
         apply_signal_fields(&mut cell, &f, idx);
     }
     if cell.band == 0 {
-        cell.band = band_from_earfcn(&cell.tech, cell.earfcn);
+        let plmn = format!("{}{}", cell.mcc, cell.mnc);
+        cell.band = band_from_earfcn_for_plmn(&cell.tech, cell.earfcn, &plmn);
     }
     Some(cell)
 }
@@ -1008,7 +1053,8 @@ pub fn parse_monsc(line: &str) -> Option<CellInfo> {
     let op = operator_name(&cell.mcc, &cell.mnc);
     cell.operator = (!op.is_empty()).then_some(op);
     if cell.band == 0 {
-        cell.band = band_from_earfcn(&cell.tech, cell.earfcn);
+        let plmn = format!("{}{}", cell.mcc, cell.mnc);
+        cell.band = band_from_earfcn_for_plmn(&cell.tech, cell.earfcn, &plmn);
     }
     Some(cell)
 }
@@ -1189,7 +1235,8 @@ pub fn parse_gtccinfo_rows(resp: &str) -> Vec<CellInfo> {
             .unwrap_or(0);
         }
         if band == 0 && tech != "WCDMA" {
-            band = band_from_earfcn(tech, cell.earfcn);
+            let plmn = format!("{}{}", cell.mcc, cell.mnc);
+            band = band_from_earfcn_for_plmn(tech, cell.earfcn, &plmn);
         }
         cell.band = band;
 

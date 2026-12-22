@@ -673,14 +673,9 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 /// 以本表为准（46004 / 46008 是中国移动的 4G / 物联网号段；广电是 46015）。
 /// `cells.rs::operator_name` 现在只是它的一个转發壳，页面口径因此统一。
 pub fn operator_from_plmn(mcc: &str, mnc: &str) -> Option<String> {
-    let name = match format!("{mcc}{mnc}").as_str() {
-        "46000" | "46002" | "46004" | "46007" | "46008" => "中国移动",
-        "46001" | "46006" | "46009" => "中国联通",
-        "46003" | "46005" | "46011" => "中国电信",
-        "46015" => "中国广电",
-        _ => return None,
-    };
-    Some(name.to_string())
+    // 统一走 carrier::carrier_from_plmn（唯一码表，含 46010/46012 补充段）
+    let code = format!("{}{}", mcc.trim(), mnc.trim());
+    super::carrier::carrier_from_plmn(&code).map(|c| c.label().to_string())
 }
 
 /// 由 IMSI 前 5 位推出运营商名（与网络侧 PLMN 互相印证）。
