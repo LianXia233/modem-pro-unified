@@ -8,7 +8,7 @@
 //! `msg_id` + `msg_seq`（同一条入站消息最多回复 5 次）；没有上下文时新短信会
 //! 进入待发队列，等用户在 QQ 里给机器人发条消息后按顺序补发。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -113,6 +113,7 @@ pub struct QqClient {
     md_cooldown: Mutex<Option<Instant>>,
     send_window: Mutex<VecDeque<Instant>>,
     pushed: Mutex<HashMap<u32, Vec<String>>>,
+    boot_seeded: Mutex<HashSet<u32>>,
     last_send: Mutex<Option<QqSendRecord>>,
     sent_ok: AtomicU64,
     sent_fail: AtomicU64,
@@ -132,6 +133,7 @@ impl QqClient {
             md_cooldown: Mutex::new(None),
             send_window: Mutex::new(VecDeque::new()),
             pushed: Mutex::new(HashMap::new()),
+            boot_seeded: Mutex::new(HashSet::new()),
             last_send: Mutex::new(None),
             sent_ok: AtomicU64::new(0),
             sent_fail: AtomicU64::new(0),
@@ -485,7 +487,7 @@ impl QqClient {
         });
     }
 
-    fn has_passive_slot(&self) -> bool {
+    pub(crate) fn has_passive_slot(&self) -> bool {
         let guard = self.inbound.lock().unwrap();
         let Some(ctx) = guard.as_ref() else {
             return false;
@@ -708,6 +710,25 @@ impl QqClient {
         let r = self.send_text_message(md, plain, true);
         self.record(&r, false);
         r
+    }
+
+    /// 开机首读短信时建立「已见基线」：启动快照里已存在的短信（含 `REC READ`
+    /// 与未读的历史验证码）一律视为已处理，避免每次重启都把旧内容当新短信重推或
+    /// 攒进待发队列。每个模组每进程只建一次基线；后续 `+CMTI` 触发的刷新照常推送。
+    pub fn seed_startup_inbox(&self, modem_id: u32, list: &[Sms]) {
+        let mut seeded = self.boot_seeded.lock().unwrap();
+        if !seeded.insert(modem_id) {
+            return;
+        }
+        let mut pushed = self.pushed.lock().unwrap();
+        let seen = pushed.entry(modem_id).or_default();
+        for s in list {
+            let key = format!("{}|{}|{}", s.index, s.timestamp, s.number);
+            if seen.len() >= PUSHED_MAX {
+                seen.remove(0);
+            }
+            seen.push(key);
+        }
     }
 
     /// 把新收到的短信推送到 QQ（去重 + 发送者过滤）；没有被动回复窗口时入队等待。
@@ -1001,5 +1022,44 @@ mod tests {
         assert_eq!(c.target_type(), "c2c");
         assert_eq!(c.target_id(), "USER_OPENID");
         assert!(c.is_ready());
+    }
+
+    #[test]
+    fn startup_inbox_is_seeded_without_pushing_old_messages() {
+        let c = QqClient::new(&cfg());
+        let old_read = Sms {
+            index: "1".into(),
+            status: "REC READ".into(),
+            number: "10086".into(),
+            timestamp: "2026-12-20".into(),
+            content: "过期验证码 1234".into(),
+            ..Default::default()
+        };
+        let old_unread = Sms {
+            index: "2".into(),
+            status: "REC UNREAD".into(),
+            number: "10086".into(),
+            timestamp: "2026-12-21".into(),
+            content: "历史通知".into(),
+            ..Default::default()
+        };
+        c.seed_startup_inbox(0, &[old_read.clone(), old_unread.clone()]);
+        assert_eq!(c.push_new_sms(0, &[old_read, old_unread]), 0);
+        assert_eq!(c.pending_count(), 0);
+
+        // 启动后新到的短信照常入队；重复 seed 不覆盖已见记录
+        let fresh = Sms {
+            index: "3".into(),
+            status: "REC UNREAD".into(),
+            number: "10086".into(),
+            timestamp: "2026-12-22".into(),
+            content: "新验证码 5678".into(),
+            ..Default::default()
+        };
+        c.seed_startup_inbox(0, std::slice::from_ref(&fresh));
+        assert_eq!(c.push_new_sms(0, std::slice::from_ref(&fresh)), 0);
+        assert_eq!(c.pending_count(), 1);
+        assert_eq!(c.push_new_sms(0, &[fresh]), 0);
+        assert_eq!(c.pending_count(), 1);
     }
 }

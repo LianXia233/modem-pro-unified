@@ -129,6 +129,14 @@ fn due(last: &Option<Instant>, now: Instant, minutes: u32) -> bool {
     }
 }
 
+/// 只有发送成功才推进计时；失败保留 due，让下一拍（30 秒后）重试当前周期，
+/// 不因一次瞬时网络错误丢掉整段间隔（最长 24 小时）的巡检报告。
+fn record_status_push(last: &mut HashMap<u32, Instant>, modem_id: u32, now: Instant, ok: bool) {
+    if ok {
+        last.insert(modem_id, now);
+    }
+}
+
 fn status_push_tick(state: &AppState, local: &mut StatusPushLocal) {
     let qq_min = state.qq.status_push_minutes();
     let fwd_min = state.forward.status_push_minutes();
@@ -147,25 +155,31 @@ fn status_push_tick(state: &AppState, local: &mut StatusPushLocal) {
         if !qq_due && !fwd_due {
             continue;
         }
-        if qq_due {
-            local.last_qq.insert(modem.id, now);
-        }
-        if fwd_due {
-            local.last_fwd.insert(modem.id, now);
-        }
         let (plain, md) = render_status_summary(state, &modem);
         let title = format!("模组 {} 状态巡检", modem.id);
         if qq_due {
-            match state.qq.send_status(&plain, &md) {
-                Ok(()) => log::info!("定时状态巡检：已通过 QQ 推送（模组 {}）", modem.id),
-                Err(e) => log::warn!("定时状态巡检 QQ 推送失败（模组 {}）: {e}", modem.id),
+            // QQ 只能被动回复：无窗口时暂缓本轮，等用户发消息后 30 秒内补发，
+            // 不在无窗口时空转消耗节流配额或累加失败计数。
+            if state.qq.has_passive_slot() {
+                let r = state.qq.send_status(&plain, &md);
+                let ok = r.is_ok();
+                match r {
+                    Ok(()) => log::info!("定时状态巡检：已通过 QQ 推送（模组 {}）", modem.id),
+                    Err(e) => log::warn!("定时状态巡检 QQ 推送失败（模组 {}）: {e}", modem.id),
+                }
+                record_status_push(&mut local.last_qq, modem.id, now, ok);
+            } else {
+                log::debug!("定时状态巡检：QQ 暂无被动回复窗口，本轮暂缓（模组 {}）", modem.id);
             }
         }
         if fwd_due {
-            match state.forward.send_status(&title, &plain) {
+            let r = state.forward.send_status(&title, &plain);
+            let ok = r.is_ok();
+            match r {
                 Ok(()) => log::info!("定时状态巡检：已通过 Webhook 转发（模组 {}）", modem.id),
                 Err(e) => log::warn!("定时状态巡检 Webhook 转发失败（模组 {}）: {e}", modem.id),
             }
+            record_status_push(&mut local.last_fwd, modem.id, now, ok);
         }
     }
 }
@@ -315,7 +329,7 @@ fn urc_tick(state: &Arc<AppState>, local: &mut UrcLocal) {
         // 就永远不会进列表、不会推微信。每模组每进程只做一次（`refresh_sms_on_urc`
         // 自带 10 秒节流，且会顺带推送页面与微信）。
         if local.sms_boot_read.insert(modem.id) {
-            refresh_sms_on_urc(state, &modem, &mut local.last_sms_read);
+            refresh_sms_on_urc(state, &modem, &mut local.last_sms_read, true);
         }
         let lines = modem.take_urc_lines();
         if !lines.is_empty() {
@@ -330,7 +344,7 @@ fn urc_tick(state: &Arc<AppState>, local: &mut UrcLocal) {
                 push_cusd(state, &modem, raw);
             }
             if act.sms_dirty {
-                refresh_sms_on_urc(state, &modem, &mut local.last_sms_read);
+                refresh_sms_on_urc(state, &modem, &mut local.last_sms_read, false);
             }
             log_urc(&modem, &lines, local.seen.entry(modem.id).or_default());
         }
@@ -370,14 +384,17 @@ fn push_cusd(state: &AppState, modem: &Modem, raw: &str) {
     }
 }
 
-/// `+CMTI` 到达：重读一次短信列表并推送（新短信的内容只有重读才拿得到）。
+/// `+CMTI` 到达或开机首读：重读一次短信列表并推送（新短信的内容只有重读才拿得到）。
 ///
 /// 节流 [`SMS_REFRESH_MIN_GAP`]：群发短信时 `+CMTI` 会连着来，每一条都重读一轮
 /// `AT+CMGL` 会把串口占满。读失败不清缓存（旧列表比空列表诚实），只记日志。
+/// `startup = true` 时 QQ 侧只把这份启动快照记为「已见基线」而不推送，避免每次
+/// 重启都把卡里留存的已读 / 过期验证码重新排队补发。
 fn refresh_sms_on_urc(
     state: &Arc<AppState>,
     modem: &Modem,
     last_read: &mut HashMap<u32, Instant>,
+    startup: bool,
 ) {
     let now = Instant::now();
     let recent = last_read
@@ -405,7 +422,12 @@ fn refresh_sms_on_urc(
                     if fwd > 0 {
                         log::info!("模组 id={id} 的新短信已转发到 Webhook（{fwd} 条）");
                     }
-                    let qq = st.qq.push_new_sms(id, &batch);
+                    let qq = if startup {
+                        st.qq.seed_startup_inbox(id, &batch);
+                        0
+                    } else {
+                        st.qq.push_new_sms(id, &batch)
+                    };
                     if qq > 0 {
                         log::info!("模组 id={id} 的新短信已推送到 QQ（{qq} 条）");
                     }
@@ -804,6 +826,17 @@ mod tests {
         assert!(super::due(&None, now, 30));
         assert!(!super::due(&Some(now), now + Duration::from_secs(29 * 60), 30));
         assert!(super::due(&Some(now), now + Duration::from_secs(30 * 60), 30));
+    }
+
+    #[test]
+    fn failed_status_push_keeps_due_for_retry() {
+        let mut last = std::collections::HashMap::new();
+        let t0 = Instant::now();
+        super::record_status_push(&mut last, 1, t0, false);
+        assert!(super::due(&last.get(&1).copied(), t0 + Duration::from_secs(30), 15));
+        super::record_status_push(&mut last, 1, t0, true);
+        assert!(!super::due(&last.get(&1).copied(), t0 + Duration::from_secs(14 * 60), 15));
+        assert!(super::due(&last.get(&1).copied(), t0 + Duration::from_secs(15 * 60), 15));
     }
 
     #[test]
