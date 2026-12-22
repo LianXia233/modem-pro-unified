@@ -13,7 +13,7 @@
 
 <p align="center">
   <b>单包全栈交付</b>：内置自研纯 Rust 原生 QMI / MBIM 拨号引擎 · netifd 双栈协议承载 · 白色毛玻璃现代 LuCI 界面<br>
-  涵盖全生命周期自动重拨 · 动态 SVG 射频仪表 · 8 大核心业务页面 · 10 大专业调试工具 · 企业微信状态告警
+  涵盖全生命周期自动重拨 · 动态 SVG 射频仪表 · 8 大核心业务页面 · 10 大专业调试工具 · 企业微信 / Webhook / QQ 机器人状态告警
 </p>
 
 </div>
@@ -38,7 +38,7 @@
 | 📱 **二级单入口 + 优雅横滚 TAB** | 侧边栏收敛为单一入口（`移动网络 → 5G 终端`），杜绝菜单树冗余；页内 TAB 栏支持鼠标滚轮横滚、平滑微调与触控滑动手势。 |
 | 📡 **动态矢量 SVG 信号量程系统** | 5 档天线信号条真实对接 3GPP 国际评级规范；RSRP / SINR / RSRQ / RSSI 4 宫格物理量程 SVG 进度刻度槽实时驱动。 |
 | 🔄 **全生命周期自愈与重拨协调器** | AT 指令与 QMI/MBIM 会话共用意图、状态机、退避与连接代次的单一协调器；插拔、异常闪退、飞行模式与配额断网均可自动平滑回收与自愈重拨。 |
-| 🧪 **808 项自动化用例保驾护航** | 拥有 808 项严格的 Rust 单元测试与回归测试（`cargo test --locked`），将厂商方言解析、端口规则与状态机逻辑逐条钉死。 |
+| 🧪 **985 项自动化用例保驾护航** | 拥有 985 项严格的 Rust 单元测试与回归测试（`cargo test --locked`），将厂商方言解析、端口规则与状态机逻辑逐条钉死。 |
 
 ---
 
@@ -55,8 +55,8 @@
 | 📡 **基站小区 (Cells)** | TAB: 小区信息 | 服务小区 PCI / EARFCN / TAC、频段信息、物理层信号参数与周边邻区基站扫描结果。 |
 | 🔒 **频段锁定 (Lock)** | TAB: 频段锁定 | 支持一键锁定指定 5G NR / LTE 工作频段（Band）、指定频点及基站物理小区 ID（PCI）。 |
 | 🧩 **模组管理 (Modules)** | TAB: 硬件模组 | 模组硬件详细信息、固件版本查询、USB / PCIe 接口拓扑识别与多模组平滑切换。 |
-| 💬 **短消息中心 (SMS)** | TAB: 短信中心 | 现代会话式短信收发、长短信自动拼接重组、本地发件归档、SMSC 短信中心配置与未读标记管理。 |
-| ⚙️ **系统服务 (Service)** | TAB: 服务配置 | 守护进程参数调优、API 端口绑定、事件通知策略、企业微信机器人与通用 Webhook 转发。 |
+| 💬 **短消息中心 (SMS)** | TAB: 短信中心 | 现代会话式短信收发、长短信自动拼接重组、本地发件归档、SMSC 短信中心配置与未读标记管理，支持企业微信 / Webhook / QQ 机器人推送与定时状态巡检。 |
+| ⚙️ **系统服务 (Service)** | TAB: 服务配置 | 守护进程参数调优、API 端口绑定、事件通知策略、企业微信机器人、通用 Webhook 转发与 QQ 机器人推送。 |
 | 🧰 **综合工具箱 (Tools)** | TAB: 调试工具 | 集成 10 大专业模组调试工具集，为射频调优与故障排查提供底层支撑。 |
 
 ### 10 项内置专业调试工具
@@ -106,8 +106,22 @@ log_level = "info"               # 日志级别: debug / info / warn / error
 auto_detect = true               # 自动探测系统 USB / PCIe 模组
 default_dial_mode = "qmi"        # 默认拨号方式: qmi / mbim / at
 
-[notify]
-wechat_webhook = ""              # 企业微信机器人告警 Webhook 地址
+[wechat]
+enabled = false                  # 企业微信机器人推送（页面扫码登录后自动写回凭据）
+
+[forward]
+enabled = false                  # 通用 Webhook 转发（飞书 / 钉钉 / Telegram / 自建 webhook）
+url = ""
+status_push_minutes = 0          # 定时状态巡检间隔（分钟，0 = 关闭）
+
+[qq]
+enabled = false                  # QQ 机器人官方网关 + 被动回复推送
+app_id = ""
+app_secret = ""
+target_type = "group"            # group / c2c / channel
+target_id = ""
+msg_format = "auto"              # auto（Markdown 失败回退纯文本）/ markdown / text
+status_push_minutes = 0          # 定时状态巡检间隔（分钟，0 = 关闭）
 ```
 
 修改配置后执行 `/etc/init.d/modemd restart` 即可热加载生效。

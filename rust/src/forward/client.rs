@@ -28,6 +28,7 @@ pub struct Overrides {
     pub url: Option<String>,
     pub template: Option<String>,
     pub allowed_senders: Option<String>,
+    pub status_push_minutes: Option<u32>,
 }
 
 /// 给页面看的视图（`GET /api/forward`）—— 不回传完整 URL query（可能带 token）。
@@ -41,6 +42,7 @@ pub struct ForwardView {
     pub url_mask: String,
     pub template: String,
     pub allowed_senders: String,
+    pub status_push_minutes: u32,
     pub default_template: String,
     pub transport_ok: bool,
     pub sent_ok: u64,
@@ -109,6 +111,19 @@ impl ForwardClient {
             .unwrap_or_else(|| self.cfg.allowed_senders.clone())
     }
 
+    pub fn status_push_minutes(&self) -> u32 {
+        self.ov
+            .lock()
+            .unwrap()
+            .status_push_minutes
+            .unwrap_or(self.cfg.status_push_minutes)
+            .min(1440)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.enabled() && !self.url().is_empty()
+    }
+
     pub fn view(&self) -> ForwardView {
         let url = self.url();
         let mask = mask_url(&url);
@@ -119,6 +134,7 @@ impl ForwardClient {
             url_mask: mask,
             template: self.template(),
             allowed_senders: self.allowed_senders(),
+            status_push_minutes: self.status_push_minutes(),
             default_template: DEFAULT_TEMPLATE.to_string(),
             transport_ok: transport::available(),
             sent_ok: self.sent_ok.load(Ordering::Relaxed),
@@ -134,6 +150,7 @@ impl ForwardClient {
         let mut url: Option<String> = None;
         let mut template: Option<String> = None;
         let mut senders: Option<String> = None;
+        let mut status_minutes: Option<u32> = None;
         for (k, v) in params {
             match k.as_str() {
                 "enabled" => enabled = Some(v == "1" || v == "true" || v == "on"),
@@ -158,6 +175,16 @@ impl ForwardClient {
                     template = Some(t);
                 }
                 "allowed_senders" => senders = Some(v.clone()),
+                "status_push_minutes" => {
+                    let n: u32 = v
+                        .trim()
+                        .parse()
+                        .map_err(|_| msg("定时状态推送间隔必须是 0~1440 的整数（分钟）"))?;
+                    if n > 1440 {
+                        return Err(msg("定时状态推送间隔不能超过 1440 分钟"));
+                    }
+                    status_minutes = Some(n);
+                }
                 _ => {}
             }
         }
@@ -178,6 +205,10 @@ impl ForwardClient {
         if let Some(s) = senders {
             ov.allowed_senders = Some(s.clone());
             writes.push(("allowed_senders".into(), s));
+        }
+        if let Some(m) = status_minutes {
+            ov.status_push_minutes = Some(m);
+            writes.push(("status_push_minutes".into(), m.to_string()));
         }
         Ok(writes)
     }
@@ -223,6 +254,24 @@ impl ForwardClient {
         if r.is_ok() {
             log::info!("Webhook 转发：测试消息已发送（{}）", mask_url(&url));
         }
+        r
+    }
+
+    /// 定时状态巡检推送：复用用户配置的 JSON 模板（`{number}` 填「状态巡检」）。
+    pub fn send_status(&self, title: &str, summary: &str) -> Result<()> {
+        if !self.is_ready() {
+            return Err(msg("Webhook 未启用或尚未配置地址"));
+        }
+        let url = self.url();
+        let vars = ForwardVars::single(
+            title,
+            "状态巡检",
+            &crate::logging::timestamp(),
+            summary,
+        );
+        let body = render_json_template(&self.template(), &vars).map_err(msg)?;
+        let r = self.post(&url, &body);
+        self.record(&r, false);
         r
     }
 

@@ -358,11 +358,38 @@ allowed_senders = ""
 #   template JSON 请求体模板；占位符 {modem} {number} {time} {content} {parts}
 #            按 JSON 字符串转义后填入，替换完成必须仍是合法 JSON
 #   allowed_senders  只转发这些号码（逗号分隔子串，留空 = 不限制）
+#   status_push_minutes  定时状态巡检推送间隔（分钟，0 = 关闭）
 # ⚠️ 地址里可能带 token：GET /api/forward 只回掩码，接口受路由器登录闸门保护。
 enabled = false
 url = ""
 template = '{"source":"modemd","modem":"{modem}","sender":"{number}","time":"{time}","content":"{content}"}'
 allowed_senders = ""
+status_push_minutes = 0
+
+[qq]
+# QQ 机器人网关 + 被动回复（对照上游 luci-app-mt5700 qqpush/qqbind）。
+# QQ 平台已停止 API v2 主动消息推送：Rust 侧用 tokio-tungstenite 维持官方网关，
+# 收到入站消息后 5 分钟内可被动回复；无窗口时新短信进入待发队列，下次发消息补发。
+#   enabled       总开关
+#   app_id        机器人 AppID（QQ 开放平台 → 开发设置）
+#   app_secret    机器人 AppSecret（只写不读，接口不回显明文）
+#   target_type   目标类型：group / c2c / channel / bind（bind = 发条消息自动写入 openid）
+#   target_id     目标群 openid / 用户 openid / 频道 id（bind 可留空）
+#   msg_format    auto（Markdown 失败自动回退纯文本）/ markdown / text
+#   allowed_senders  只推送这些发送者（逗号分隔子串，留空 = 不限制）
+#   admin_url     可选，https 管理页地址：Markdown 消息附「打开管理页」按钮
+#   max_per_minute   通道级每分钟上限（0 = 不限，最大 60）
+#   status_push_minutes  定时状态巡检推送间隔（分钟，0 = 关闭）
+enabled = false
+app_id = ""
+app_secret = ""
+target_type = "group"
+target_id = ""
+msg_format = "auto"
+allowed_senders = ""
+admin_url = ""
+max_per_minute = 20
+status_push_minutes = 0
 
 [ntp]
 # 插件自带的 SNTP 校时（不动系统时钟，只校准插件自己的时间源）。

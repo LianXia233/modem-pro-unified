@@ -16,6 +16,8 @@ pub struct ForwardConfig {
     pub template: String,
     /// 只转发这些发送者（逗号分隔子串，留空 = 不限制，与 `[wechat]` 同口径）
     pub allowed_senders: String,
+    /// 定时状态巡检推送间隔（分钟，0 = 关闭）
+    pub status_push_minutes: u32,
 }
 
 impl Default for ForwardConfig {
@@ -25,6 +27,7 @@ impl Default for ForwardConfig {
             url: String::new(),
             template: DEFAULT_FORWARD_TEMPLATE.to_string(),
             allowed_senders: String::new(),
+            status_push_minutes: 0,
         }
     }
 }
@@ -33,6 +36,9 @@ impl ForwardConfig {
     pub(super) fn normalize(&mut self) {
         if self.template.trim().is_empty() {
             self.template = DEFAULT_FORWARD_TEMPLATE.to_string();
+        }
+        if self.status_push_minutes > 1440 {
+            self.status_push_minutes = 1440;
         }
     }
 }

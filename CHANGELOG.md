@@ -11,6 +11,36 @@
 
 ## [未发布]
 
+### 功能：QQ 机器人网关 + 被动回复与定时状态巡检（对照 luci-app-mt5700）
+
+- 新增 `[qq]` 配置段、`qq` 模块与 `GET /api/qq`、`POST /api/qq/set`、`POST /api/qq/test`；
+  AppSecret 只写不读，接口仅回 `app_secret_set`，保存前整体校验并写回 `config.toml`。
+- QQ 平台已于 2025-04-21 停止 API v2 主动消息推送，因此采用**官方 WebSocket 网关 +
+  被动回复**：新增 `qq::gateway`（tokio-tungstenite + rustls）维持长连接，Hello/Identify/
+  心跳/重连完备，支持 `group` / `c2c` / `channel`，并支持 `bind` 模式——给机器人发一条消息
+  自动捕获 openid 并写回配置。
+- 发送时附带最近入站消息的 `msg_id` + `msg_seq`（同一消息最多 5 次回复）；支持 `text` /
+  `markdown` / `auto`（含键盘失败去键盘重试、Markdown 失败回退纯文本并 600 秒冷却）、
+  内嵌 https 管理页跳转按钮、每分钟节流与发送者过滤。
+- 网关内置命令：发送「状态」返回网络/运营商/频段/信号/短信摘要，「流量」返回速率与累计，
+  「短信」补发排队提醒，「帮助」显示菜单。无被动回复窗口时新短信进入待发队列（最多 20 条），
+  用户下次发消息自动按序补发。
+- 新增按模组的定时状态巡检循环（`[qq]` / `[forward]` 各自 `status_push_minutes`，0 = 关闭，
+  无需页面在线，使用单调时钟计时）：向已启用通道推送网络、信号与短信摘要。
+- 修复 Codex 评审发现：`apply_set` 改 AppID/AppSecret 时同步失效 token 缓存、消除
+  overrides/token 互斥锁反转；状态巡检计时改用 `Instant`；QQ / Webhook 的布尔与整数配置改用
+  `config::patch::set_raw` 写裸 TOML 值，重启可正常加载；失败短信自动转入待发队列重试；
+  网页关闭 QQ 后 5 秒内主动断开网关并停止回复/补发；开机首读短信为 QQ 建立「已见基线」，
+  不再把卡里留存的已读 / 过期验证码当新短信重推或排队；状态巡检只在发送成功时推进计时，
+  Webhook 瞬时失败下一拍即重试，QQ 无被动回复窗口时暂缓而不空耗节流配额。
+
+### 修复：Codex PR #4 P1 — 短信密码持久化路径单测
+
+- 抽出 `sms_auth::persist_password`：先写 `config.toml`，成功后才切换运行期密码，统一 trim；
+  补充 3 个单元测试覆盖「写盘成功并生效 trim 后密码」「写盘失败保持旧密码与现有 token」
+  「空密码关闭短信锁」。
+
+
 ### 架构：LuCI 访问后端改为 ubus 桥（移除 ucode wget）
 
 - Rust/Tokio 后端注册 ubus 对象 `modemd`，方法 `request(path, method, body)`；内部复用
