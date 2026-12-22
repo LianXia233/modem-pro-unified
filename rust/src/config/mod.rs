@@ -15,6 +15,7 @@ mod loader;
 mod net;
 mod ntp;
 pub mod patch;
+pub mod qq;
 mod quota;
 mod serial;
 mod sim;
@@ -33,6 +34,7 @@ pub use duration::parse_duration;
 pub use loader::{default_log_file, default_pid_file, load};
 pub use net::{NetConfig, DEFAULT_WAN_DNS};
 pub use ntp::NtpConfig;
+pub use qq::QqConfig;
 pub use quota::{QuotaConfig, ACTION_BLOCK, ACTION_BLOCK_RF, ACTION_WARN};
 pub use serial::SerialConfig;
 pub use sim::SimConfig;
@@ -56,6 +58,7 @@ pub struct Config {
     pub ui: UiConfig,
     pub wechat: WeChatConfig,
     pub forward: ForwardConfig,
+    pub qq: QqConfig,
 }
 
 impl Config {
@@ -68,6 +71,7 @@ impl Config {
         self.ui.normalize();
         self.wechat.normalize();
         self.forward.normalize();
+        self.qq.normalize();
         self.ntp.normalize();
     }
 

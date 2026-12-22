@@ -11,6 +11,27 @@
 
 ## [未发布]
 
+### 功能：QQ 机器人推送与定时状态巡检（对照 luci-app-mt5700）
+
+- 新增 `[qq]` 配置段与 `qq` 模块：QQ 开放平台官方 API v2 主动消息（`bots.qq.com` 取
+  AppAccessToken 并提前 120 秒刷新；按 `group` / `c2c` / `channel` 路由到对应发送接口）。
+- 支持 `text` / `markdown` / `auto` 三种格式；`auto` 下 Markdown（含内嵌「打开管理页」键盘）
+  发送失败会去掉键盘重试，再回退纯文本并进入 600 秒冷却；支持每小时/分钟级通道节流、
+  发送者过滤、新短信去重、发送计数与最近结果记录。
+- 新增 `GET /api/qq`、`POST /api/qq/set`、`POST /api/qq/test`；AppSecret 只写不读、接口仅回
+  `app_secret_set`，保存时先校验后写回 `config.toml` 并立即覆盖内存状态。
+- 短信页新增「QQ 机器人推送」页签；`+CMTI` 新短信在独立 `spawn_blocking_detached` 任务中与
+  微信、Webhook 并行推送，不在 URC 采样拍内做 HTTPS 阻塞。
+- 新增按模组的定时状态巡检循环（`[qq]` / `[forward]` 各自 `status_push_minutes`，0 = 关闭，
+  无需页面在线）：向已启用通道推送网络制式/运营商/频段、RSRP/RSRQ/SINR 与短信数量摘要。
+
+### 修复：Codex PR #4 P1 — 短信密码持久化路径单测
+
+- 抽出 `sms_auth::persist_password`：先写 `config.toml`，成功后才切换运行期密码，统一 trim；
+  补充 3 个单元测试覆盖「写盘成功并生效 trim 后密码」「写盘失败保持旧密码与现有 token」
+  「空密码关闭短信锁」。
+
+
 ### 架构：LuCI 访问后端改为 ubus 桥（移除 ucode wget）
 
 - Rust/Tokio 后端注册 ubus 对象 `modemd`，方法 `request(path, method, body)`；内部复用

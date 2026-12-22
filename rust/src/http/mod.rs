@@ -90,6 +90,8 @@ pub struct AppState {
     pub(crate) wechat: crate::wechat::client::WeChatClient,
     /// 通用 Webhook 转发客户端（`[forward]`，`/api/forward/*` 与 `+CMTI` 路径共用）
     pub(crate) forward: crate::forward::client::ForwardClient,
+    /// QQ 机器人推送客户端（`[qq]`，`/api/qq/*` 与 `+CMTI` 路径共用）
+    pub(crate) qq: crate::qq::client::QqClient,
     /// 短信发件归档台账（sms_archive.json：模组本身不保存已发送短信）
     pub(crate) sms_archive: Arc<crate::runtime::store::SmsArchiveStore>,
     /// 只读状态缓存：页面首屏用「旧值 + 年龄」，不再每条都发 AT（见 http/cache.rs）
@@ -209,6 +211,7 @@ pub async fn serve(
     // 企业微信客户端要在 cfg 移进 AppState **之前**建（它持有配置快照）
     let wechat = crate::wechat::client::WeChatClient::new(&cfg.wechat);
     let forward = crate::forward::client::ForwardClient::new(&cfg.forward);
+    let qq = crate::qq::client::QqClient::new(&cfg.qq);
     let state = Arc::new(AppState {
         mgr,
         cfg,
@@ -239,6 +242,7 @@ pub async fn serve(
         )),
         wechat,
         forward,
+        qq,
         sms_archive: Arc::new(crate::runtime::store::SmsArchiveStore::new(
             crate::runtime::store::sms_archive_file(config_path),
         )),

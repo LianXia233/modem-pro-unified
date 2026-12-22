@@ -49,6 +49,7 @@ pub fn spawn_all(state: &Arc<AppState>, shutdown: &watch::Receiver<bool>) {
     // `dialer::supervisor().reconcile()`：一个模组一个意图、一张退避表，
     // 不再有第二个「自动拨号守护」独立决策。
     spawn_push(state, state.cfg.server.push_interval, shutdown);
+    spawn_status_push(state, shutdown);
     spawn_traffic(state, state.cfg.server.traffic_interval, shutdown);
     spawn_quota(state, QUOTA_INTERVAL, shutdown);
     if state.cfg.server.change_interval > 0 {
@@ -93,6 +94,167 @@ pub(crate) const VIEWER_WINDOW_S: i64 = 60;
 const SMS_REFRESH_MIN_GAP: Duration = Duration::from_secs(10);
 
 /// URC 循环的本地状态（跨拍保留）。
+/// 定时状态巡检推送节拍（秒）：每 30 秒检查一次是否到期，不看有没有页面在线。
+const STATUS_PUSH_TICK: u64 = 30;
+
+/// 定时状态巡检的本地计时（按模组记录上次推送时刻，Unix 秒）。
+#[derive(Default)]
+struct StatusPushLocal {
+    last_qq: HashMap<u32, i64>,
+    last_fwd: HashMap<u32, i64>,
+}
+
+/// 起定时状态巡检循环：向已启用且配置好的 QQ 机器人 / Webhook 周期性推送
+/// 模组网络、信号与短信摘要（`[qq] status_push_minutes` / `[forward]` 同键）。
+///
+/// 间隔为 0 或两个通道都关闭时直接跳过启动，不占任何定时器。
+fn spawn_status_push(state: &Arc<AppState>, shutdown: &watch::Receiver<bool>) {
+    // 始终起循环：定时间隔可以在页面上从 0 改成非 0 而无需重启进程。
+    let state = state.clone();
+    periodic::spawn(
+        Spec::new("status_push", Duration::from_secs(STATUS_PUSH_TICK)),
+        StatusPushLocal::default(),
+        move |local| status_push_tick(&state, local),
+        shutdown.clone(),
+    );
+}
+
+fn status_push_tick(state: &AppState, local: &mut StatusPushLocal) {
+    let qq_min = state.qq.status_push_minutes();
+    let fwd_min = state.forward.status_push_minutes();
+    let qq_ready = qq_min > 0 && state.qq.is_ready();
+    let fwd_ready = fwd_min > 0 && state.forward.is_ready();
+    if !qq_ready && !fwd_ready {
+        return;
+    }
+    let now = unix_now();
+    for modem in state.mgr.all() {
+        if !modem.is_running() {
+            continue;
+        }
+        let qq_due = qq_ready
+            && now - local.last_qq.get(&modem.id).copied().unwrap_or(0) >= (qq_min as i64) * 60;
+        let fwd_due = fwd_ready
+            && now - local.last_fwd.get(&modem.id).copied().unwrap_or(0) >= (fwd_min as i64) * 60;
+        if !qq_due && !fwd_due {
+            continue;
+        }
+        if qq_due {
+            local.last_qq.insert(modem.id, now);
+        }
+        if fwd_due {
+            local.last_fwd.insert(modem.id, now);
+        }
+        let (plain, md) = render_status_summary(state, &modem);
+        let title = format!("模组 {} 状态巡检", modem.id);
+        if qq_due {
+            match state.qq.send_status(&plain, &md) {
+                Ok(()) => log::info!("定时状态巡检：已通过 QQ 推送（模组 {}）", modem.id),
+                Err(e) => log::warn!("定时状态巡检 QQ 推送失败（模组 {}）: {e}", modem.id),
+            }
+        }
+        if fwd_due {
+            match state.forward.send_status(&title, &plain) {
+                Ok(()) => log::info!("定时状态巡检：已通过 Webhook 转发（模组 {}）", modem.id),
+                Err(e) => log::warn!("定时状态巡检 Webhook 转发失败（模组 {}）: {e}", modem.id),
+            }
+        }
+    }
+}
+
+/// 组装状态巡检文本（纯函数部分独立出来便于单测）。
+pub(crate) fn format_status_summary(
+    modem_id: u32,
+    time: &str,
+    signal: Option<&crate::modem::model::SignalInfo>,
+    net: Option<&crate::modem::model::NetworkStatus>,
+    sms_total: usize,
+    sms_unread: usize,
+) -> (String, String) {
+    let mut lines: Vec<(String, String)> = Vec::new();
+    lines.push(("时间".into(), time.to_string()));
+    if let Some(n) = net {
+        let tech = n
+            .tech_label
+            .clone()
+            .or_else(|| n.tech.clone())
+            .or_else(|| n.net_tech.clone())
+            .unwrap_or_else(|| "未识别".into());
+        lines.push(("网络".into(), tech));
+        if let Some(op) = &n.operator {
+            lines.push(("运营商".into(), op.clone()));
+        }
+        if let Some(band) = n
+            .band_text
+            .clone()
+            .or_else(|| n.band_label.clone())
+            .filter(|b| !b.trim().is_empty())
+        {
+            lines.push(("频段".into(), band));
+        }
+        lines.push(("PS 注册".into(), n.ps_reg.text.clone()));
+    } else {
+        lines.push(("网络".into(), "查询失败".into()));
+    }
+    if let Some(s) = signal {
+        let rsrp = if s.nr_rsrp != 0 {
+            format!("{} dBm", s.nr_rsrp)
+        } else if (1..=31).contains(&s.rssi) {
+            format!("{} dBm（CSQ）", s.rssi * 2 - 113)
+        } else {
+            "未上报".into()
+        };
+        let mut sig = format!("RSRP {rsrp}");
+        if s.nr_rsrq != 0 {
+            sig.push_str(&format!(" / RSRQ {} dB", s.nr_rsrq));
+        }
+        if s.nr_sinr != 0 {
+            sig.push_str(&format!(" / SINR {} dB", s.nr_sinr));
+        }
+        lines.push(("信号".into(), sig));
+    } else {
+        lines.push(("信号".into(), "查询失败".into()));
+    }
+    lines.push((
+        "短信".into(),
+        format!("共 {sms_total} 条（未读 {sms_unread}）"),
+    ));
+    let plain = format!(
+        "模组 {modem_id} 状态巡检\n{}",
+        lines
+            .iter()
+            .map(|(k, v)| format!("{k}：{v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let md = format!(
+        "## 模组 {modem_id} 状态巡检\n{}",
+        lines
+            .iter()
+            .map(|(k, v)| format!("- **{k}**：{v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    (plain, md)
+}
+
+fn render_status_summary(
+    state: &AppState,
+    modem: &Modem,
+) -> (String, String) {
+    let signal = modem.signal().ok();
+    let net = Some(modem.network_status(state.allow_roaming()));
+    let (total, unread) = modem.sms_counts();
+    format_status_summary(
+        modem.id,
+        &crate::logging::timestamp(),
+        signal.as_ref(),
+        net.as_ref(),
+        total,
+        unread,
+    )
+}
+
 #[derive(Default)]
 struct UrcLocal {
     /// 已经做过「开机首读短信」的模组（每会话一次）。
@@ -234,6 +396,10 @@ fn refresh_sms_on_urc(
                     let fwd = st.forward.push_new_sms(id, &batch);
                     if fwd > 0 {
                         log::info!("模组 id={id} 的新短信已转发到 Webhook（{fwd} 条）");
+                    }
+                    let qq = st.qq.push_new_sms(id, &batch);
+                    if qq > 0 {
+                        log::info!("模组 id={id} 的新短信已推送到 QQ（{qq} 条）");
                     }
                 });
             }
@@ -573,7 +739,7 @@ fn network_due(state: &AppState, last: &mut HashMap<u32, i64>) -> Vec<u32> {
 ///
 /// `schedule` 不在其中：它由 `http::serve` 单独接线，不计入本函数。
 pub fn loop_count(state: &AppState) -> usize {
-    let mut n = 6; // urc / netprov / push / traffic / quota / hotplug
+    let mut n = 7; // urc / netprov / push / status_push / traffic / quota / hotplug
     if state.cfg.server.change_interval > 0 {
         n += 1;
     }
@@ -614,11 +780,49 @@ fn spawn_netprov(state: &Arc<AppState>, interval: u64, shutdown: &watch::Receive
 
 #[cfg(test)]
 mod tests {
-    use super::QUOTA_INTERVAL;
+    use super::{format_status_summary, QUOTA_INTERVAL};
+    use crate::modem::model::{NetworkStatus, SignalInfo};
 
     #[test]
     fn quota_loop_ignores_clients() {
         // 配额是「24 小时都得生效」的东西：节拍固定，不看有没有客户端在线
         assert_eq!(QUOTA_INTERVAL, 60);
+    }
+
+    #[test]
+    fn status_summary_includes_network_signal_and_sms() {
+        let sig = SignalInfo {
+            rssi: 25,
+            nr_rsrp: -95,
+            nr_rsrq: -9,
+            nr_sinr: 15,
+            ..Default::default()
+        };
+        let net = NetworkStatus {
+            operator: Some("中国移动".into()),
+            tech_label: Some("NR5G-NSA".into()),
+            ..Default::default()
+        };
+        let (plain, md) = format_status_summary(1, "2026-12-22 10:00", Some(&sig), Some(&net), 12, 3);
+        assert!(plain.contains("模组 1 状态巡检"));
+        assert!(plain.contains("中国移动"));
+        assert!(plain.contains("RSRP -95 dBm"));
+        assert!(plain.contains("SINR 15 dB"));
+        assert!(plain.contains("共 12 条（未读 3）"));
+        assert!(md.contains("## 模组 1 状态巡检"));
+        assert!(md.contains("- **运营商**：中国移动"));
+    }
+
+    #[test]
+    fn status_summary_falls_back_to_csq_and_reports_query_failure() {
+        let sig = SignalInfo {
+            rssi: 20,
+            ..Default::default()
+        };
+        let (plain, _) = format_status_summary(2, "t", Some(&sig), None, 0, 0);
+        assert!(plain.contains("RSRP -73 dBm（CSQ）"));
+        assert!(plain.contains("网络：查询失败"));
+        let (p2, _) = format_status_summary(2, "t", None, Some(&NetworkStatus::default()), 0, 0);
+        assert!(p2.contains("信号：查询失败"));
     }
 }
